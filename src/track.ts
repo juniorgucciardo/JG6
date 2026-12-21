@@ -848,7 +848,7 @@ export class TrackSystem {
     ctx.shadowColor = 'rgba(255, 46, 147, 0.85)';
     ctx.shadowBlur = 18;
     ctx.fillStyle = '#fff5da';
-    ctx.fillText('JUNIORS MOTO RACING', w * 0.5, h * 0.48);
+    ctx.fillText('Junior Moto Racing', w * 0.5, h * 0.48);
 
     // Subtle sub-stripe
     ctx.shadowBlur = 8;

@@ -75,7 +75,7 @@ async function bootstrap(): Promise<void> {
   const statNearMiss = document.getElementById('stat-nearmiss')!;
 
   const isTouch = window.matchMedia('(pointer: coarse)').matches || 'ontouchstart' in window;
-  let selectedRider: RiderId = 'lucas';
+  let selectedRider: RiderId = 'Junior';
   let selectedBike: BikeId = 'scooter';
   let selectedMobileMode: MobileControlMode = 'botoes';
   try {
