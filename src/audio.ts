@@ -33,6 +33,9 @@ export class RacingAudio {
   private sirenGain: GainNode | null = null;
   private sirenPhase = 0;
 
+  private heliRotorFilter: BiquadFilterNode | null = null;
+  private heliRotorGain: GainNode | null = null;
+
   private noiseBuffer: AudioBuffer | null = null;
 
   constructor() {
@@ -160,6 +163,38 @@ export class RacingAudio {
     this.sirenOsc.connect(this.sirenGain);
     this.sirenGain.connect(dest);
     this.sirenOsc.start();
+
+    // 4. Subtle Helicopter Rotor Chop (filtered noise modulated by ~13 Hz blade LFO)
+    const heliSrc = ctx.createBufferSource();
+    heliSrc.buffer = this.noiseBuffer;
+    heliSrc.loop = true;
+
+    this.heliRotorFilter = ctx.createBiquadFilter();
+    this.heliRotorFilter.type = 'lowpass';
+    this.heliRotorFilter.frequency.value = 125;
+    this.heliRotorFilter.Q.value = 2.4;
+
+    const chopGain = ctx.createGain();
+    chopGain.gain.value = 0.55;
+
+    const chopLfo = ctx.createOscillator();
+    chopLfo.type = 'sine';
+    chopLfo.frequency.value = 13.2;
+    const chopDepth = ctx.createGain();
+    chopDepth.gain.value = 0.42;
+    chopLfo.connect(chopDepth);
+    chopDepth.connect(chopGain.gain);
+
+    this.heliRotorGain = ctx.createGain();
+    this.heliRotorGain.gain.value = 0.0001;
+
+    heliSrc.connect(this.heliRotorFilter);
+    this.heliRotorFilter.connect(chopGain);
+    chopGain.connect(this.heliRotorGain);
+    this.heliRotorGain.connect(dest);
+
+    heliSrc.start();
+    chopLfo.start();
   }
 
   public updateContinuous(
@@ -168,7 +203,9 @@ export class RacingAudio {
     speedNorm: number,
     drifting: boolean,
     turboActive: boolean,
-    policeProximity: number
+    policeProximity: number,
+    tunnelMix = 0,
+    heliLevel = 0
   ): void {
     const ctx = this.manager.context;
     if (!ctx || !this.synthsReady || !this.engineGain || !this.engineOsc1 || !this.engineOsc2 || !this.engineFilter) {
@@ -180,19 +217,21 @@ export class RacingAudio {
       this.engineGain.gain.setTargetAtTime(0.0001, now, 0.08);
       this.driftGain?.gain.setTargetAtTime(0.0001, now, 0.05);
       this.sirenGain?.gain.setTargetAtTime(0.0001, now, 0.08);
+      this.heliRotorGain?.gain.setTargetAtTime(0.0001, now, 0.08);
       return;
     }
 
-    // Simulate 5-gear RPM sawtooth curve so engine sounds thrilling as speed climbs
+    const tMix = Math.max(0, Math.min(1, tunnelMix));
+
+    // Simulate 5-gear RPM sawtooth curve; slightly deeper & muffled with tunnel resonance when inside a tunnel
     const gearPos = (speedNorm * 4.4) % 1.0;
-    const baseFreq = 68 + speedNorm * 135 + gearPos * 55 + (turboActive ? 45 : 0);
+    const rawFreq = 68 + speedNorm * 135 + gearPos * 55 + (turboActive ? 45 : 0);
+    const baseFreq = rawFreq * (1 - tMix * 0.085);
     this.engineOsc1.frequency.setTargetAtTime(baseFreq, now, 0.04);
     this.engineOsc2.frequency.setTargetAtTime(baseFreq * 1.99, now, 0.04);
-    this.engineFilter.frequency.setTargetAtTime(
-      280 + speedNorm * 1200 + (turboActive ? 900 : 0),
-      now,
-      0.05
-    );
+    const rawCutoff = 280 + speedNorm * 1200 + (turboActive ? 900 : 0);
+    this.engineFilter.frequency.setTargetAtTime(rawCutoff * (1 - tMix * 0.44), now, 0.06);
+    this.engineFilter.Q.setTargetAtTime(3.2 + tMix * 2.4, now, 0.08);
     this.engineGain.gain.setTargetAtTime(
       0.065 + speedNorm * 0.075 + (turboActive ? 0.04 : 0),
       now,
@@ -213,6 +252,14 @@ export class RacingAudio {
       this.sirenOsc.frequency.setTargetAtTime(wail, now, 0.03);
       const targetSiren = policeProximity > 0.05 ? policeProximity * 0.055 : 0.0001;
       this.sirenGain.gain.setTargetAtTime(targetSiren, now, 0.08);
+    }
+
+    // Helicopter rotor audio (muffled & lowered inside tunnels, restored smoothly on exit)
+    if (this.heliRotorGain && this.heliRotorFilter) {
+      const hLvl = Math.max(0, Math.min(1, heliLevel));
+      const targetHeliGain = hLvl > 0.01 ? hLvl * 0.045 : 0.0001;
+      this.heliRotorGain.gain.setTargetAtTime(targetHeliGain, now, 0.12);
+      this.heliRotorFilter.frequency.setTargetAtTime(130 - tMix * 75, now, 0.12);
     }
   }
 

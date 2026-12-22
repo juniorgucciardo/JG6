@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
   <meta name="pillowfort:mobile-ready">
-  <title>Grand thaft Junior 6</title>
+  <title>Asfalto Quente: Moto Fuga</title>
   
   <script type="importmap">
   {"imports": {
@@ -291,11 +291,26 @@
     .hud-wanted-card.chasing .wanted-siren-tag {
       display: block;
     }
+    .wanted-radar-tag {
+      display: none;
+      margin-top: 3px;
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: 0.09em;
+      color: #8af5ff;
+      text-transform: uppercase;
+      opacity: 0.92;
+    }
+    .hud-wanted-card.off-radar .wanted-radar-tag {
+      display: block;
+    }
 
     .pos-block {
       display: flex;
       align-items: baseline;
       gap: 3px;
+      flex-shrink: 0;
+      white-space: nowrap;
     }
     .pos-num {
       font-size: 34px;
@@ -308,6 +323,7 @@
       font-size: 16px;
       font-weight: 700;
       color: rgba(255, 255, 255, 0.72);
+      white-space: nowrap;
     }
 
     .lap-block {
@@ -786,6 +802,19 @@
       flex-direction: column;
       gap: 6px;
     }
+    .track-section {
+      margin-bottom: 10px;
+      text-align: left;
+    }
+    .track-list {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 6px;
+    }
+    .track-btn {
+      justify-content: flex-start;
+      padding: 7px 11px;
+    }
     .choice-btn {
       width: 100%;
       min-height: 44px;
@@ -1004,7 +1033,7 @@
     .controls-hint {
       margin-top: 10px;
       font-size: 13px;
-      line-height: 1.45; e
+      line-height: 1.45;
       color: rgba(255, 255, 255, 0.78);
     }
     .controls-hint strong {
@@ -1037,19 +1066,70 @@
     }
 
     @media (max-width: 560px) {
+      .title-card {
+        padding: 12px 14px 12px;
+      }
+      .game-title {
+        font-size: clamp(24px, 6.2vw, 32px);
+      }
+      .game-subtitle {
+        margin: 4px 0 8px;
+        font-size: 13px;
+      }
+      .track-section {
+        margin-bottom: 8px;
+      }
       .garage-grid {
-        grid-template-columns: 1fr;
+        grid-template-columns: 1fr 1fr;
+        gap: 7px;
+        margin-bottom: 8px;
+      }
+      .garage-section {
+        padding: 6px 8px;
+      }
+      .choice-btn {
+        padding: 5px 7px;
+        gap: 6px;
+      }
+      .choice-avatar {
+        width: 28px;
+        height: 28px;
+      }
+      .choice-name {
+        font-size: 13px;
+      }
+      .choice-sub {
+        font-size: 11px;
+      }
+      .stats-strip {
+        padding: 6px 10px;
+        margin-bottom: 8px;
+      }
+      .options-row {
+        margin-bottom: 8px;
+        gap: 6px;
+      }
+      .controls-hint {
+        margin-top: 7px;
+        font-size: 12px;
       }
       .hud-left-stack {
-        max-width: 196px;
+        max-width: 204px;
         gap: 5px;
       }
       .hud-race-card {
-        padding: 6px 10px;
-        gap: 10px;
+        padding: 6px 9px;
+        gap: 8px;
+        overflow: hidden;
       }
-      .pos-num { font-size: 26px; }
-      .lap-block { min-width: 84px; }
+      .pos-num { font-size: 24px; }
+      .pos-total { font-size: 13px; }
+      .lap-block { min-width: 0; }
+      .lap-row {
+        font-size: 12px;
+        gap: 4px;
+        white-space: nowrap;
+      }
       .hud-nitro-card, .hud-wanted-card {
         padding: 5px 10px 6px;
       }
@@ -1248,6 +1328,20 @@
         line-height: 1.08;
       }
       .choice-sub { display: none; }
+      .track-section {
+        margin-bottom: 6px;
+      }
+      .track-list .choice-btn {
+        min-height: 44px;
+        padding: 4px 8px;
+        flex-direction: column;
+        align-items: flex-start;
+        text-align: left;
+      }
+      .track-list .choice-sub {
+        display: block;
+        font-size: 11px;
+      }
       .stats-strip {
         padding: 5px 10px;
         margin-bottom: 6px;
@@ -1330,6 +1424,7 @@
               <div id="hud-wanted-fill" class="wanted-bar-fill"></div>
             </div>
             <div id="hud-wanted-siren" class="wanted-siren-tag">● VIATURA NA COLA</div>
+            <div id="hud-off-radar" class="wanted-radar-tag">◎ FORA DO RADAR</div>
           </div>
         </div>
 
@@ -1381,8 +1476,14 @@
     <div id="screen-title" class="screen-overlay">
       <div class="title-card">
         <div class="kicker">CORRIDA CLANDESTINA COSTEIRA</div>
-        <h1 class="game-title">JG6</h1>
-        <p class="game-subtitle">Escolha seu piloto, sua moto e domine a avenida costeira ao pôr do sol.</p>
+        <h1 class="game-title">ASFALTO QUENTE: MOTO FUGA</h1>
+        <p class="game-subtitle">Escolha a pista, seu piloto e sua moto para acelerar na fuga.</p>
+
+        <!-- Track Selection -->
+        <div class="garage-section track-section">
+          <div class="section-label"><span>PISTA</span></div>
+          <div id="track-list" class="track-list" role="group" aria-label="Escolher Pista"></div>
+        </div>
 
         <!-- Rider & Bike Selection -->
         <div class="garage-grid">

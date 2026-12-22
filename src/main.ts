@@ -1,5 +1,6 @@
 import { MotoFugaGame } from './game';
 import { GENRE_LABELS } from './audio';
+import { TRACKS } from './tracks';
 import {
   BIKES,
   CAMERA_LABELS,
@@ -61,6 +62,7 @@ async function bootstrap(): Promise<void> {
   const countdownNum = document.getElementById('countdown-num')!;
   const controlsHint = document.getElementById('controls-hint')!;
 
+  const trackListEl = document.getElementById('track-list')!;
   const riderListEl = document.getElementById('rider-list')!;
   const bikeListEl = document.getElementById('bike-list')!;
   const statSpeedLabel = document.getElementById('stat-speed-label')!;
@@ -75,7 +77,8 @@ async function bootstrap(): Promise<void> {
   const statNearMiss = document.getElementById('stat-nearmiss')!;
 
   const isTouch = window.matchMedia('(pointer: coarse)').matches || 'ontouchstart' in window;
-  let selectedRider: RiderId = 'Junior';
+  let selectedTrackId: string = TRACKS[0].id;
+  let selectedRider: RiderId = 'lucas';
   let selectedBike: BikeId = 'scooter';
   let selectedMobileMode: MobileControlMode = 'botoes';
   try {
@@ -201,6 +204,7 @@ async function bootstrap(): Promise<void> {
       // Wanted bar (top-left)
       hudWantedFill.style.width = `${snap.wanted}%`;
       hudWantedCard.classList.toggle('chasing', snap.policeActive);
+      hudWantedCard.classList.toggle('off-radar', Boolean(snap.offRadar));
       for (let i = 0; i < hudWantedStars.length; i++) {
         hudWantedStars[i].classList.toggle('lit', i < snap.wantedLevel);
       }
@@ -250,8 +254,30 @@ async function bootstrap(): Promise<void> {
     },
   });
 
-  // Render Rider & Bike selection cards with subtle personality icons
+  // Render Track, Rider & Bike selection cards with subtle personality icons
   const renderGarageCards = () => {
+    trackListEl.innerHTML = '';
+    for (const t of TRACKS) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = `choice-btn track-btn${t.id === selectedTrackId ? ' selected' : ''}`;
+      btn.dataset.track = t.id;
+      btn.innerHTML = `
+        <span class="choice-meta">
+          <span class="choice-name">${t.name}</span>
+          <span class="choice-sub">${t.summary}</span>
+        </span>
+      `;
+      btn.addEventListener('click', () => {
+        selectedTrackId = t.id;
+        game.setTrack(t.id);
+        trackListEl.querySelectorAll('.choice-btn').forEach((el) => {
+          el.classList.toggle('selected', (el as HTMLElement).dataset.track === t.id);
+        });
+      });
+      trackListEl.appendChild(btn);
+    }
+
     riderListEl.innerHTML = '';
     for (const r of playableCharacters) {
       const btn = document.createElement('button');
@@ -333,6 +359,11 @@ async function bootstrap(): Promise<void> {
     setBike: (id: BikeId) => {
       selectedBike = id;
       game.setBike(id);
+      renderGarageCards();
+    },
+    setTrack: (trackId: string) => {
+      selectedTrackId = trackId;
+      game.setTrack(trackId);
       renderGarageCards();
     },
   };

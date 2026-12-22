@@ -270,6 +270,186 @@ export const CAMERA_LABELS: Record<CameraMode, string> = {
   baixa: 'BAIXA',
 };
 
+export type TrackEdgeType =
+  | 'beach_stalls'
+  | 'curb_buildings'
+  | 'plaza'
+  | 'guardrail'
+  | 'tunnel_wall'
+  | 'urban'
+  | 'bridge'
+  | 'none';
+export type TrackSceneryStyle = 'coastal_orla';
+
+export interface TrackMedianOpening {
+  /** Longitudinal offset in meters from the start of this segment */
+  offsetMeters: number;
+  /** Total opening width in meters */
+  widthMeters: number;
+}
+
+export interface TrackSegmentConfig {
+  /** Segment length in meters */
+  length: number;
+  /** Signed horizontal curvature (rad/m) */
+  curvature: number;
+  /** Full asphalt road width in meters (both carriageways + central median) */
+  roadWidth: number;
+  /** Starting elevation (Y in meters) */
+  startElevation: number;
+  /** Ending elevation (Y in meters) */
+  endElevation: number;
+  /** Whether this segment has a physical raised central median */
+  hasMedian: boolean;
+  /** Crossing openings cut into the central median along this segment */
+  medianOpenings: TrackMedianOpening[];
+  /** Lateral edge / sidewalk prop style */
+  edgeType: TrackEdgeType;
+  /** Whether the pursuit helicopter may operate/drop flares over this segment */
+  allowHelicopter: boolean;
+  /** Whether semi-truck stunt ramps may be placed on this segment */
+  allowRamps: boolean;
+  /** Whether this segment is enclosed in a tunnel */
+  hasTunnel: boolean;
+  /** Optional per-segment FogExp2 color override (hex) for smooth area transitions */
+  fogColor?: number;
+  /** Optional per-segment FogExp2 density override */
+  fogDensity?: number;
+  /** Optional per-segment sky tint multiplier (hex) for smooth area transitions */
+  skyTint?: number;
+  /** Optional explicit 2D [x, z] waypoint for exact closed-circuit reproduction */
+  waypoint?: [number, number];
+}
+
+export interface TrackThemeConfig {
+  sky: {
+    zenith: [number, number, number];
+    midSky: [number, number, number];
+    horizon: [number, number, number];
+    below: [number, number, number];
+    sunDir: [number, number, number];
+    sunGlowColor: [number, number, number];
+    sunDiscColor: [number, number, number];
+  };
+  fog: {
+    color: number;
+    density: number;
+  };
+  lighting: {
+    hemisphereSky: number;
+    hemisphereGround: number;
+    hemisphereIntensity: number;
+    sunColor: number;
+    sunIntensity: number;
+    toneMappingExposure: number;
+  };
+  sceneryStyle: TrackSceneryStyle;
+  ground: {
+    oceanColorDeep: [number, number, number];
+    oceanColorReflect: [number, number, number];
+    oceanSunColor: [number, number, number];
+    oceanPos: [number, number, number];
+    sandColor: number;
+    sandRadius: number;
+    sandPos: [number, number, number];
+  };
+  roadMaterials: {
+    sidewalkBaseColor: string;
+    sidewalkGridColor: string;
+    skirtColor: number;
+    railColor: number;
+    railEmissive: number;
+    curbColor: number;
+    turfColor: number;
+    startArchNeonColor: number;
+    checkpointArchNeonColor: number;
+  };
+}
+
+export interface TrackStartGridSlot {
+  /** Longitudinal position s in meters */
+  s: number;
+  /** Normalized lateral offset (-1 = left road edge, +1 = right road edge) */
+  lateralNorm: number;
+}
+
+export interface TrackStartGridConfig {
+  gantryS: number;
+  bannerTitle: string;
+  bannerSubtitle: string;
+  slots: TrackStartGridSlot[];
+}
+
+export interface TrackCheckpointConfig {
+  /** Fractional lap progress (0..1) */
+  fraction: number;
+}
+
+export interface TrackSpawningConfig {
+  nitroPickups: {
+    spacingMeters: number;
+    startOffsetMeters: number;
+    endMarginMeters: number;
+    lanePatternNorm: number[];
+  };
+  rampTrucks: {
+    spacingMeters: number;
+    startOffsetMeters: number;
+    endMarginMeters: number;
+    lateralNorm: number;
+    width: number;
+    length: number;
+    height: number;
+  };
+  sidewalkProps: {
+    rightSpacingMeters: number;
+    rightStartOffsetMeters: number;
+    rightEndMarginMeters: number;
+    leftSpacingMeters: number;
+    leftStartOffsetMeters: number;
+    leftEndMarginMeters: number;
+  };
+  traffic: {
+    spacingMeters: number;
+    startOffsetMeters: number;
+    endMarginMeters: number;
+    lanePatternNorm: number[];
+  };
+  scenery: {
+    streetlightSpacingMeters: number;
+    palmSpacingMeters: number;
+    skylineSpacingMeters: number;
+    medianBollardSpacingMeters: number;
+    medianPalmSpacingMeters: number;
+  };
+}
+
+export type TimeOfDayPreset = 'sunset' | 'dusk' | 'neon_night';
+
+export interface TrackTimeOfDayConfig {
+  mode: 'fixed' | 'by_lap';
+  preset: TimeOfDayPreset;
+  /** Ordered per-lap presets when mode === 'by_lap' (e.g. ['sunset', 'dusk', 'neon_night']) */
+  lapPresets?: TimeOfDayPreset[];
+}
+
+export interface TrackConfig {
+  id: string;
+  name: string;
+  summary: string;
+  laps: number;
+  wantedGainRate: number;
+  timeOfDay: TrackTimeOfDayConfig;
+  splineTension: number;
+  medianHalfWidth: number;
+  sidewalkWidth: number;
+  theme: TrackThemeConfig;
+  startGrid: TrackStartGridConfig;
+  checkpoints: TrackCheckpointConfig[];
+  spawning: TrackSpawningConfig;
+  segments: TrackSegmentConfig[];
+}
+
 export interface TrackSample {
   pos: THREE.Vector3;
   tangent: THREE.Vector3;
@@ -277,11 +457,33 @@ export interface TrackSample {
   up: THREE.Vector3;
   curvature: number;
   slopeAngle: number;
+  roadWidth: number;
+  roadHalfWidth: number;
+  medianHalfWidth: number;
+  sidewalkWidth: number;
+  hasMedian: boolean;
+  edgeType: TrackEdgeType;
+  allowHelicopter: boolean;
+  allowRamps: boolean;
+  hasTunnel: boolean;
+  plazaFactor: number;
+  segmentIndex: number;
+}
+
+export interface TunnelQuery {
+  inTunnel: boolean;
+  allowHelicopter: boolean;
+  distToEntrance: number;
+  entranceS: number;
+  distToExit: number;
+  exitS: number;
+  ceilingHeight: number;
 }
 
 export interface RampDef {
   s: number;
   lateral: number;
+  lateralNorm: number;
   width: number;
   length: number;
   height: number;
@@ -291,6 +493,7 @@ export interface TurboPickup {
   id: number;
   s: number;
   lateral: number;
+  lateralNorm: number;
   active: boolean;
   respawnTimer: number;
   pulseTimer: number;
@@ -356,6 +559,12 @@ export interface GameSnapshot {
   activePoliceCount: number;
   airborne: boolean;
   policeActive: boolean;
+  inTunnel?: boolean;
+  offRadar?: boolean;
+  trackId: string;
+  trackName: string;
+  timeOfDayPhase?: TimeOfDayPreset;
+  timeOfDayBlend?: number;
   musicGenre: MusicGenre;
   cameraMode: CameraMode;
   mobileControlMode: MobileControlMode;
@@ -404,6 +613,7 @@ export interface GameHandle {
   setMobileControlMode(mode: MobileControlMode): void;
   setRider(riderId: RiderId): void;
   setBike(bikeId: BikeId): void;
+  setTrack(trackId: string): void;
 }
 
 declare global {

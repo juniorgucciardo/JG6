@@ -1,18 +1,6 @@
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
-import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
-import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
-import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
-import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
-import {
-  TrackSystem,
-  ROAD_HALF_WIDTH,
-  MEDIAN_HALF_WIDTH,
-  SIDEWALK_WIDTH,
-  CARRIAGEWAY_CENTER,
-  SUNSET_FOG_COLOR,
-  SUNSET_FOG_DENSITY,
-} from './track';
+import { TrackSystem } from './track';
 import { RacingAudio } from './audio';
 import { InputManager } from './input';
 import { warmupShaders } from './shaderWarmup';
@@ -32,6 +20,7 @@ import {
   type RiderId,
   type SidewalkProp,
   type SidewalkPropKind,
+  type TimeOfDayPreset,
   type TrackSample,
   type TurboPickup,
 } from './types';
@@ -44,6 +33,7 @@ interface RivalAgent {
   character: CharacterConfig;
   s: number;
   lateral: number;
+  lateralNorm: number;
   targetLateral: number;
   height: number;
   vy: number;
@@ -81,7 +71,10 @@ interface RivalAgent {
   nitroTrailMesh: THREE.Mesh;
   nitroTrailMat: THREE.MeshBasicMaterial;
   trailMat: THREE.MeshBasicMaterial;
+  underglow: THREE.Mesh;
   underglowMat: THREE.MeshBasicMaterial;
+  headlightBeam: THREE.Mesh;
+  taillightPool: THREE.Mesh;
   blobShadow: THREE.Mesh;
   debugLabelSprite: THREE.Sprite | null;
   debugLabelCanvas: HTMLCanvasElement | null;
@@ -93,6 +86,7 @@ interface RivalAgent {
 interface TrafficAgent {
   s: number;
   lateral: number;
+  lateralNorm: number;
   speed: number; // positive = same dir, negative = oncoming
   nearMissed: boolean;
   mesh: THREE.Group;
@@ -105,6 +99,7 @@ interface PoliceAgent {
   active: boolean;
   s: number;
   lateral: number;
+  lateralNorm: number;
   speed: number;
   attackSide: number;
   attackTimer: number;
@@ -113,9 +108,9 @@ interface PoliceAgent {
   mesh: THREE.Group;
   redGlow: THREE.Mesh;
   blueGlow: THREE.Mesh;
-  redHalo: THREE.Mesh;
-  blueHalo: THREE.Mesh;
-  beacon: THREE.Object3D;
+  redHalo: THREE.Sprite;
+  blueHalo: THREE.Sprite;
+  beacon: THREE.Sprite;
 }
 
 interface SparkParticle {
@@ -152,20 +147,20 @@ export interface HudCallbacks {
   onReady: () => void;
 }
 
-const TOTAL_LAPS = 3;
 const FIXED_DT = 1 / 60;
 const CAMERA_ORDER: CameraMode[] = ['distante', 'padrao', 'baixa'];
 const PLAYER_BASE_NORMAL_SPEED = 54.5;
 const PLAYER_BASE_NORMAL_ACCEL = 20.0;
 const PLAYER_LAUNCH_SPEED = 14.0;
+const RIVAL_RIGHT_LANE_NORMS = [4.4 / 17.2, 7.6 / 17.2, 10.8 / 17.2, 14.0 / 17.2];
+const RIVAL_LEFT_LANE_NORMS = [-13.4 / 17.2, -9.2 / 17.2, -5.0 / 17.2];
 
 export class MotoFugaGame {
   private canvas: HTMLCanvasElement;
   private renderer: THREE.WebGLRenderer;
   private scene: THREE.Scene;
   private camera: THREE.PerspectiveCamera;
-  private composer: EffectComposer;
-  private bloomPass: UnrealBloomPass;
+  private hemiLight: THREE.HemisphereLight;
   private sunLight: THREE.DirectionalLight;
 
   private track = new TrackSystem();
@@ -187,10 +182,29 @@ export class MotoFugaGame {
   private bikeTemplates: Partial<Record<BikeId, THREE.Group>> = {};
   private rivalTemplate: THREE.Group | null = null;
   private rivalRosterRiderId: RiderId | null = null;
+  private loadedAssets: {
+    asphaltTex: THREE.Texture;
+    buildingTex: THREE.Texture;
+    palmScene: THREE.Group;
+    rampTruckScene: THREE.Group;
+    policeScene: THREE.Group;
+    carScene: THREE.Group;
+    turboScene: THREE.Group;
+  } | null = null;
+  private timeOfDayPhase: TimeOfDayPreset = 'sunset';
+  private timeOfDayBlend = 0;
+  private timeOfDayNightFactor = 0;
+  private trafficBodyMats: THREE.MeshStandardMaterial[] = [];
+  private trafficExtraMats: THREE.Material[] = [];
+  private pickupHaloGeo: THREE.BufferGeometry | null = null;
+  private pickupHaloMat: THREE.Material | null = null;
+  private sidewalkPropGeos: THREE.BufferGeometry[] = [];
+  private sidewalkPropMats: THREE.Material[] = [];
 
   // Player state
   private pS = 10;
   private pLateral = 12.6;
+  private pLateralNorm = 12.6 / 17.2;
   private pLatVel = 0;
   private pHeight = 0;
   private pVy = 0;
@@ -232,6 +246,12 @@ export class MotoFugaGame {
   // Player visuals
   private playerRoot = new THREE.Group();
   private playerBlobShadow: THREE.Mesh;
+  private playerHeadlightPool: THREE.Mesh;
+  private playerHeadlightMat: THREE.MeshBasicMaterial;
+  private playerHeadlightCorePool: THREE.Mesh;
+  private playerHeadlightCoreMat: THREE.MeshBasicMaterial;
+  private playerTaillightPool: THREE.Mesh;
+  private playerTaillightMat: THREE.MeshBasicMaterial;
   private playerBikeModel: THREE.Group | null = null;
   private playerWheelF: THREE.Object3D | null = null;
   private playerWheelR: THREE.Object3D | null = null;
@@ -242,14 +262,26 @@ export class MotoFugaGame {
 
   // Shared lightweight geometries & emissive/shadow materials (zero per-instance duplication)
   private blobShadowTex: THREE.CanvasTexture;
+  private softRadialGlowTex: THREE.CanvasTexture;
+  private sirenHaloTex: THREE.CanvasTexture;
+  private headlightConeTex: THREE.CanvasTexture;
+  private headlightCoreTex: THREE.CanvasTexture;
+  private spotlightConeTex: THREE.CanvasTexture;
   private blobShadowGeo: THREE.PlaneGeometry;
   private blobShadowMat: THREE.MeshBasicMaterial;
   private sharedHeadlightMat: THREE.MeshStandardMaterial;
   private sharedTaillightMat: THREE.MeshStandardMaterial;
   private sharedTaillightAmberMat: THREE.MeshStandardMaterial;
+  private trafficHeadlightBeamMat: THREE.MeshBasicMaterial;
+  private trafficHeadlightSpriteMat: THREE.SpriteMaterial;
+  private trafficTaillightPoolMat: THREE.MeshBasicMaterial;
+  private trafficTaillightSpriteMat: THREE.SpriteMaterial;
+  private rivalHeadlightBeamMat: THREE.MeshBasicMaterial;
+  private rivalTaillightPoolMat: THREE.MeshBasicMaterial;
+  private rivalTaillightSpriteMat: THREE.SpriteMaterial;
   private playerFlameOuterGeo: THREE.ConeGeometry;
   private playerFlameInnerGeo: THREE.ConeGeometry;
-  private rivalUnderglowGeo: THREE.CircleGeometry;
+  private rivalUnderglowGeo: THREE.PlaneGeometry;
   private rivalTrailGeo: THREE.BoxGeometry;
   private rivalNitroTrailGeo: THREE.BoxGeometry;
   private rivalMarkerConeGeo: THREE.ConeGeometry;
@@ -259,7 +291,11 @@ export class MotoFugaGame {
   private policeRedMat: THREE.MeshStandardMaterial | null = null;
   private policeBlueMat: THREE.MeshStandardMaterial | null = null;
   private policeWhiteMat: THREE.MeshStandardMaterial | null = null;
-  private policeBeaconMat: THREE.MeshBasicMaterial | null = null;
+  private policeGroundRedMat: THREE.MeshBasicMaterial | null = null;
+  private policeGroundBlueMat: THREE.MeshBasicMaterial | null = null;
+  private policeRedHaloMat: THREE.SpriteMaterial | null = null;
+  private policeBlueHaloMat: THREE.SpriteMaterial | null = null;
+  private policeBeaconMat: THREE.SpriteMaterial | null = null;
   private flareSmokeMats: [THREE.MeshBasicMaterial[], THREE.MeshBasicMaterial[]] = [[], []];
 
   // AI & World entities
@@ -276,26 +312,31 @@ export class MotoFugaGame {
   private energyMatRed: THREE.MeshBasicMaterial | null = null;
   private energyMatBlue: THREE.MeshBasicMaterial | null = null;
 
-  // Helicopter
+  // Helicopter & tunnel state
   private heliGroup: THREE.Group | null = null;
   private heliMainRotor: THREE.Object3D | null = null;
   private heliTailRotor: THREE.Object3D | null = null;
   private heliSpotCone: THREE.Mesh | null = null;
+  private heliSpotMat: THREE.MeshBasicMaterial | null = null;
   private heliFlareTimer = 3.2;
+  private heliTunnelState: 'pursuing' | 'approaching' | 'in_tunnel' | 'exiting' = 'pursuing';
+  private heliExitTimer = 0;
+  private heliAudioLevel = 0.85;
+  private tunnelAudioMix = 0;
+  private playerInTunnel = false;
+  private playerTunnelVisualMix = 0;
 
   // Reusable math temporaries (zero per-frame GC)
-  private tmpSample: TrackSample = {
-    pos: new THREE.Vector3(),
-    tangent: new THREE.Vector3(),
-    right: new THREE.Vector3(),
-    up: new THREE.Vector3(),
-    curvature: 0,
-    slopeAngle: 0,
-  };
+  private tmpSample: TrackSample = this.track.sample(0);
+  private tmpSample2: TrackSample = this.track.sample(0);
+  private tmpSample3: TrackSample = this.track.sample(0);
+  private tmpSample4: TrackSample = this.track.sample(0);
   private tmpBasis = new THREE.Matrix4();
   private tmpCamPos = new THREE.Vector3();
   private tmpCamLook = new THREE.Vector3();
   private tmpVec = new THREE.Vector3();
+  private tmpVec2 = new THREE.Vector3();
+  private tmpVec3 = new THREE.Vector3();
   private tmpNegRight = new THREE.Vector3();
   private currentCamPos = new THREE.Vector3(0, 4, -10);
   private currentCamLook = new THREE.Vector3(0, 1.5, 20);
@@ -305,49 +346,48 @@ export class MotoFugaGame {
   constructor(canvas: HTMLCanvasElement, callbacks: HudCallbacks) {
     this.canvas = canvas;
     this.callbacks = callbacks;
+    const theme = this.track.config.theme;
 
     this.renderer = new THREE.WebGLRenderer({
       canvas,
       antialias: true,
       powerPreference: 'high-performance',
     });
-    // Mobile optimization: cap pixel ratio to 1.5 across all devices
+    // Mobile optimization: cap pixel ratio to 1.5 across all devices, direct ACESFilmicToneMapping without EffectComposer overhead
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.5));
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.toneMappingExposure = 0.98;
+    this.renderer.toneMappingExposure = theme.lighting.toneMappingExposure;
     // Lightweight lighting: disable heavy real-time shadow map passes in favor of soft asphalt blob shadows
     this.renderer.shadowMap.enabled = false;
 
     this.scene = new THREE.Scene();
-    // Exponential sunset horizon fog harmonized with the warm golden-coral horizon
-    this.scene.fog = new THREE.FogExp2(SUNSET_FOG_COLOR, SUNSET_FOG_DENSITY);
+    // Exponential horizon fog driven by TrackConfig.theme.fog
+    this.scene.fog = new THREE.FogExp2(theme.fog.color, theme.fog.density);
 
     this.camera = new THREE.PerspectiveCamera(64, window.innerWidth / Math.max(1, window.innerHeight), 0.25, 2000);
 
-    // Post-processing (half-res subtle bloom for neon, emissive lights & sunset glow)
-    this.composer = new EffectComposer(this.renderer);
-    this.composer.addPass(new RenderPass(this.scene, this.camera));
-    this.bloomPass = new UnrealBloomPass(
-      new THREE.Vector2(Math.floor(window.innerWidth * 0.5), Math.floor(window.innerHeight * 0.5)),
-      0.26,
-      0.4,
-      0.92
+    // Track-themed lighting: hemisphere + non-shadow-casting directional sun
+    this.hemiLight = new THREE.HemisphereLight(
+      theme.lighting.hemisphereSky,
+      theme.lighting.hemisphereGround,
+      theme.lighting.hemisphereIntensity
     );
-    this.composer.addPass(this.bloomPass);
-    this.composer.addPass(new OutputPass());
+    this.scene.add(this.hemiLight);
 
-    // Lightweight sunset lighting: warm tropical sky/ground hemisphere + non-shadow-casting directional sun
-    const hemi = new THREE.HemisphereLight(0xffb88c, 0x3a2458, 1.92);
-    this.scene.add(hemi);
-
-    this.sunLight = new THREE.DirectionalLight(0xffae66, 3.05);
+    this.sunLight = new THREE.DirectionalLight(theme.lighting.sunColor, theme.lighting.sunIntensity);
     this.sunLight.castShadow = false;
     this.scene.add(this.sunLight);
     this.scene.add(this.sunLight.target);
 
-    // Shared soft circular blob shadow texture, geometry & material
+    // Shared soft procedural Canvas 2D textures (zero extra downloads)
     this.blobShadowTex = this.createBlobShadowTexture();
+    this.softRadialGlowTex = this.createSoftRadialGlowTexture();
+    this.sirenHaloTex = this.createSirenHaloTexture();
+    this.headlightConeTex = this.createHeadlightConeTexture();
+    this.headlightCoreTex = this.createHeadlightCoreTexture();
+    this.spotlightConeTex = this.createSpotlightConeTexture();
+
     this.blobShadowGeo = new THREE.PlaneGeometry(1, 1);
     this.blobShadowGeo.rotateX(-Math.PI / 2);
     this.blobShadowMat = new THREE.MeshBasicMaterial({
@@ -361,27 +401,140 @@ export class MotoFugaGame {
     this.playerBlobShadow = new THREE.Mesh(this.blobShadowGeo, this.blobShadowMat);
     this.playerBlobShadow.scale.set(1.65, 1, 2.85);
 
+    // Two-layer additive ground headlight cone (outer wide/long soft beam + tighter brighter core ahead of wheel) & red taillight glow
+    this.playerHeadlightMat = new THREE.MeshBasicMaterial({
+      map: this.headlightConeTex,
+      color: 0xffeec2,
+      transparent: true,
+      opacity: 0.14,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      polygonOffset: true,
+      polygonOffsetFactor: -2,
+      polygonOffsetUnits: -2,
+    });
+    this.playerHeadlightPool = new THREE.Mesh(this.blobShadowGeo, this.playerHeadlightMat);
+    this.playerHeadlightPool.scale.set(8.2, 1, 20.5);
+
+    this.playerHeadlightCoreMat = new THREE.MeshBasicMaterial({
+      map: this.headlightCoreTex,
+      color: 0xfff6dc,
+      transparent: true,
+      opacity: 0.12,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      polygonOffset: true,
+      polygonOffsetFactor: -3,
+      polygonOffsetUnits: -3,
+    });
+    this.playerHeadlightCorePool = new THREE.Mesh(this.blobShadowGeo, this.playerHeadlightCoreMat);
+    this.playerHeadlightCorePool.scale.set(3.8, 1, 9.2);
+
+    this.playerTaillightMat = new THREE.MeshBasicMaterial({
+      map: this.softRadialGlowTex,
+      color: 0xff2233,
+      transparent: true,
+      opacity: 0.18,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      polygonOffset: true,
+      polygonOffsetFactor: -2,
+      polygonOffsetUnits: -2,
+    });
+    this.playerTaillightPool = new THREE.Mesh(this.blobShadowGeo, this.playerTaillightMat);
+    this.playerTaillightPool.scale.set(2.0, 1, 2.8);
+
     // Shared emissive vehicle light materials (headlights & taillights without dynamic PointLights/SpotLights)
     this.sharedHeadlightMat = new THREE.MeshStandardMaterial({
       color: 0xfff8e6,
       emissive: 0xfff0c2,
-      emissiveIntensity: 3.2,
-      roughness: 0.15,
+      emissiveIntensity: 1.25,
+      roughness: 0.2,
       metalness: 0.1,
     });
     this.sharedTaillightMat = new THREE.MeshStandardMaterial({
       color: 0xff2233,
-      emissive: 0xff1122,
-      emissiveIntensity: 3.4,
-      roughness: 0.2,
+      emissive: 0xff1628,
+      emissiveIntensity: 1.3,
+      roughness: 0.25,
       metalness: 0.1,
     });
     this.sharedTaillightAmberMat = new THREE.MeshStandardMaterial({
       color: 0xff9911,
       emissive: 0xff7700,
-      emissiveIntensity: 2.2,
-      roughness: 0.2,
+      emissiveIntensity: 1.0,
+      roughness: 0.25,
       metalness: 0.1,
+    });
+
+    // Shared additive glow planes & sprites for traffic and rival night/tunnel legibility (zero extra PointLights)
+    this.trafficHeadlightBeamMat = new THREE.MeshBasicMaterial({
+      map: this.headlightConeTex,
+      color: 0xffe8a8,
+      transparent: true,
+      opacity: 0.10,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      polygonOffset: true,
+      polygonOffsetFactor: -2,
+      polygonOffsetUnits: -2,
+    });
+    this.trafficHeadlightSpriteMat = new THREE.SpriteMaterial({
+      map: this.softRadialGlowTex,
+      color: 0xffefba,
+      transparent: true,
+      opacity: 0.18,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+    });
+    this.trafficTaillightPoolMat = new THREE.MeshBasicMaterial({
+      map: this.softRadialGlowTex,
+      color: 0xff2030,
+      transparent: true,
+      opacity: 0.10,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      polygonOffset: true,
+      polygonOffsetFactor: -2,
+      polygonOffsetUnits: -2,
+    });
+    this.trafficTaillightSpriteMat = new THREE.SpriteMaterial({
+      map: this.softRadialGlowTex,
+      color: 0xff2233,
+      transparent: true,
+      opacity: 0.16,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+    });
+    this.rivalHeadlightBeamMat = new THREE.MeshBasicMaterial({
+      map: this.headlightConeTex,
+      color: 0xfff0c8,
+      transparent: true,
+      opacity: 0.10,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      polygonOffset: true,
+      polygonOffsetFactor: -2,
+      polygonOffsetUnits: -2,
+    });
+    this.rivalTaillightPoolMat = new THREE.MeshBasicMaterial({
+      map: this.softRadialGlowTex,
+      color: 0xff1e30,
+      transparent: true,
+      opacity: 0.14,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      polygonOffset: true,
+      polygonOffsetFactor: -2,
+      polygonOffsetUnits: -2,
+    });
+    this.rivalTaillightSpriteMat = new THREE.SpriteMaterial({
+      map: this.softRadialGlowTex,
+      color: 0xff2233,
+      transparent: true,
+      opacity: 0.22,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
     });
 
     // Shared player & rival VFX geometries (reused across bike/rider swaps)
@@ -408,11 +561,11 @@ export class MotoFugaGame {
       depthWrite: false,
     });
 
-    this.rivalUnderglowGeo = new THREE.CircleGeometry(1.18, 18);
+    this.rivalUnderglowGeo = new THREE.PlaneGeometry(2.35, 2.35);
     this.rivalUnderglowGeo.rotateX(-Math.PI / 2);
-    this.rivalTrailGeo = new THREE.BoxGeometry(0.08, 0.08, 2.2);
-    this.rivalNitroTrailGeo = new THREE.BoxGeometry(0.36, 0.14, 3.0);
-    this.rivalNitroTrailGeo.translate(0, 0, -1.5);
+    this.rivalTrailGeo = new THREE.BoxGeometry(0.07, 0.07, 1.15);
+    this.rivalNitroTrailGeo = new THREE.BoxGeometry(0.32, 0.12, 2.8);
+    this.rivalNitroTrailGeo.translate(0, 0, -1.4);
     this.rivalMarkerConeGeo = new THREE.ConeGeometry(0.28, 0.52, 4);
     this.rivalMarkerConeGeo.rotateX(Math.PI);
     this.rivalMarkerRingGeo = new THREE.RingGeometry(0.24, 0.36, 16);
@@ -469,6 +622,158 @@ export class MotoFugaGame {
     return tex;
   }
 
+  private createSoftRadialGlowTexture(): THREE.CanvasTexture {
+    const size = 128;
+    const canvas = document.createElement('canvas');
+    canvas.width = size;
+    canvas.height = size;
+    const ctx = canvas.getContext('2d')!;
+    const half = size * 0.5;
+    const grad = ctx.createRadialGradient(half, half, 0, half, half, half);
+    grad.addColorStop(0.0, 'rgba(255, 255, 255, 0.94)');
+    grad.addColorStop(0.24, 'rgba(255, 255, 255, 0.58)');
+    grad.addColorStop(0.55, 'rgba(255, 255, 255, 0.18)');
+    grad.addColorStop(0.84, 'rgba(255, 255, 255, 0.0)');
+    grad.addColorStop(1.0, 'rgba(255, 255, 255, 0.0)');
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, size, size);
+    const tex = new THREE.CanvasTexture(canvas);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    return tex;
+  }
+
+  private createSirenHaloTexture(): THREE.CanvasTexture {
+    const size = 128;
+    const canvas = document.createElement('canvas');
+    canvas.width = size;
+    canvas.height = size;
+    const ctx = canvas.getContext('2d')!;
+    const half = size * 0.5;
+    const grad = ctx.createRadialGradient(half, half, 0, half, half, half);
+    grad.addColorStop(0.0, 'rgba(255, 255, 255, 0.96)');
+    grad.addColorStop(0.16, 'rgba(255, 255, 255, 0.68)');
+    grad.addColorStop(0.42, 'rgba(255, 255, 255, 0.24)');
+    grad.addColorStop(0.68, 'rgba(255, 255, 255, 0.05)');
+    grad.addColorStop(0.82, 'rgba(255, 255, 255, 0.0)');
+    grad.addColorStop(1.0, 'rgba(255, 255, 255, 0.0)');
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, size, size);
+    const tex = new THREE.CanvasTexture(canvas);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    return tex;
+  }
+
+  private createHeadlightConeTexture(): THREE.CanvasTexture {
+    const w = 128;
+    const h = 128;
+    const canvas = document.createElement('canvas');
+    canvas.width = w;
+    canvas.height = h;
+    const ctx = canvas.getContext('2d')!;
+    ctx.clearRect(0, 0, w, h);
+
+    // After PlaneGeometry.rotateX(-PI/2), canvas top (y=0) points toward -Z (near vehicle)
+    // and canvas bottom (y=h) points toward +Z (far ahead on the road).
+    const imgData = ctx.createImageData(w, h);
+    const data = imgData.data;
+    for (let y = 0; y < h; y++) {
+      const v = y / (h - 1); // 0 = near vehicle, 1 = far ahead
+      // Smooth fade-in near nose and smooth fade-out reaching 0 well before far edge (v=0.95)
+      const tNear = Math.max(0, Math.min(1, v / 0.14));
+      const nearFade = tNear * tNear * (3 - 2 * tNear);
+      const tFar = Math.max(0, Math.min(1, (0.95 - v) / 0.85));
+      const farFade = Math.pow(tFar, 1.15);
+      // Fans out wide & smoothly, staying within 0.86 of half-width so edges reach 0 cleanly
+      const halfCone = 0.18 + Math.pow(v, 0.72) * 0.68;
+      for (let x = 0; x < w; x++) {
+        const u = Math.abs((x / (w - 1)) * 2 - 1); // 0 = center, 1 = edge
+        const edgeRatio = u / Math.max(0.001, halfCone);
+        let horiz = 0;
+        if (edgeRatio < 1) {
+          const t = 1 - edgeRatio;
+          const s = t * t * (3 - 2 * t);
+          horiz = s * (0.40 + 0.60 * s);
+        }
+        const alpha = Math.max(0, Math.min(1, nearFade * farFade * horiz * 0.94));
+        const idx = (y * w + x) * 4;
+        data[idx] = 255;
+        data[idx + 1] = 246;
+        data[idx + 2] = 222;
+        data[idx + 3] = Math.round(alpha * 255);
+      }
+    }
+    ctx.putImageData(imgData, 0, 0);
+
+    const tex = new THREE.CanvasTexture(canvas);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    return tex;
+  }
+
+  private createHeadlightCoreTexture(): THREE.CanvasTexture {
+    const w = 128;
+    const h = 128;
+    const canvas = document.createElement('canvas');
+    canvas.width = w;
+    canvas.height = h;
+    const ctx = canvas.getContext('2d')!;
+    ctx.clearRect(0, 0, w, h);
+
+    // Brighter, tighter warm-white inner headlight core right ahead of the front wheel
+    const imgData = ctx.createImageData(w, h);
+    const data = imgData.data;
+    for (let y = 0; y < h; y++) {
+      const v = y / (h - 1);
+      const tNear = Math.max(0, Math.min(1, v / 0.16));
+      const nearFade = tNear * tNear * (3 - 2 * tNear);
+      const tFar = Math.max(0, Math.min(1, (0.92 - v) / 0.78));
+      const farFade = Math.pow(tFar, 1.6);
+      const halfCone = 0.14 + Math.pow(v, 0.82) * 0.50;
+      for (let x = 0; x < w; x++) {
+        const u = Math.abs((x / (w - 1)) * 2 - 1);
+        const edgeRatio = u / Math.max(0.001, halfCone);
+        let horiz = 0;
+        if (edgeRatio < 1) {
+          const t = 1 - edgeRatio;
+          horiz = Math.pow(t * t * (3 - 2 * t), 1.4);
+        }
+        const alpha = Math.max(0, Math.min(1, nearFade * farFade * horiz * 0.92));
+        const idx = (y * w + x) * 4;
+        data[idx] = 255;
+        data[idx + 1] = 250;
+        data[idx + 2] = 234;
+        data[idx + 3] = Math.round(alpha * 255);
+      }
+    }
+    ctx.putImageData(imgData, 0, 0);
+
+    const tex = new THREE.CanvasTexture(canvas);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    return tex;
+  }
+
+  private createSpotlightConeTexture(): THREE.CanvasTexture {
+    const w = 64;
+    const h = 256;
+    const canvas = document.createElement('canvas');
+    canvas.width = w;
+    canvas.height = h;
+    const ctx = canvas.getContext('2d')!;
+    // Smooth vertical beam gradient: soft origin at top, smooth falloff to 0 at bottom (no harsh ring or banding)
+    const grad = ctx.createLinearGradient(0, 0, 0, h);
+    grad.addColorStop(0.0, 'rgba(255, 246, 214, 0.0)');
+    grad.addColorStop(0.08, 'rgba(255, 246, 214, 0.62)');
+    grad.addColorStop(0.32, 'rgba(255, 246, 214, 0.34)');
+    grad.addColorStop(0.68, 'rgba(255, 246, 214, 0.11)');
+    grad.addColorStop(0.90, 'rgba(255, 246, 214, 0.02)');
+    grad.addColorStop(1.0, 'rgba(255, 246, 214, 0.0)');
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, w, h);
+
+    const tex = new THREE.CanvasTexture(canvas);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    return tex;
+  }
+
   private onResizeBound = () => this.handleResize();
   private onContextLostBound = (e: Event) => {
     e.preventDefault();
@@ -481,8 +786,6 @@ export class MotoFugaGame {
     this.camera.aspect = w / h;
     this.camera.updateProjectionMatrix();
     this.renderer.setSize(w, h, false);
-    this.composer.setSize(w, h);
-    this.bloomPass.resolution.set(Math.floor(w * 0.5), Math.floor(h * 0.5));
   }
 
   public async init(): Promise<void> {
@@ -516,25 +819,68 @@ export class MotoFugaGame {
       this.audio.preload(),
     ]);
 
+    const markSharedTemplate = (root: THREE.Object3D) => {
+      root.traverse((obj) => {
+        if (obj instanceof THREE.Mesh) {
+          if (obj.geometry) obj.geometry.userData.sharedTemplate = true;
+          const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
+          for (const m of mats) {
+            if (!m) continue;
+            m.userData.sharedTemplate = true;
+            const std = m as THREE.MeshStandardMaterial;
+            if (std.map) std.map.userData.sharedTemplate = true;
+            if (std.emissiveMap) std.emissiveMap.userData.sharedTemplate = true;
+          }
+        }
+      });
+    };
+    [
+      scooterGltf.scene,
+      bikeGltf.scene,
+      crossGltf.scene,
+      rampTruckGltf.scene,
+      carGltf.scene,
+      policeGltf.scene,
+      heliGltf.scene,
+      palmGltf.scene,
+      turboGltf.scene,
+    ].forEach(markSharedTemplate);
+    asphaltTex.userData.sharedTemplate = true;
+    buildingTex.userData.sharedTemplate = true;
+
+    this.loadedAssets = {
+      asphaltTex,
+      buildingTex,
+      palmScene: palmGltf.scene,
+      rampTruckScene: rampTruckGltf.scene,
+      policeScene: policeGltf.scene,
+      carScene: carGltf.scene,
+      turboScene: turboGltf.scene,
+    };
+
     this.bikeTemplates = {
       scooter: scooterGltf.scene,
       esportiva: bikeGltf.scene,
       cross: crossGltf.scene,
     };
 
-    // Build coastal world with wide boulevard, frequent median crossovers, rideable sidewalks & ramp trucks
+    // Build world with modular segments, sidewalks, ramp trucks & optional scenic urban police blockades
     this.track.buildEnvironment(
       this.scene,
       this.renderer,
       asphaltTex,
       buildingTex,
       palmGltf.scene,
-      rampTruckGltf.scene
+      rampTruckGltf.scene,
+      policeGltf.scene
     );
 
-    // Setup Player Bike & Rider (live-swappable on start screen!) + soft asphalt blob shadow
+    // Setup Player Bike & Rider (live-swappable on start screen!) + soft asphalt blob shadow & dual-layer ground lights
     this.scene.add(this.playerRoot);
     this.scene.add(this.playerBlobShadow);
+    this.scene.add(this.playerHeadlightPool);
+    this.scene.add(this.playerHeadlightCorePool);
+    this.scene.add(this.playerTaillightPool);
     this.rebuildPlayerBike();
 
     // Setup 5 Competitive Visually-Highlighted Rival Racers
@@ -567,7 +913,6 @@ export class MotoFugaGame {
       renderer: this.renderer,
       scene: this.scene,
       camera: this.camera,
-      composer: this.composer,
       deferredObjects: [scooterGltf.scene, bikeGltf.scene, crossGltf.scene],
       textures: [asphaltTex, buildingTex],
     });
@@ -632,7 +977,7 @@ export class MotoFugaGame {
           const m = mat.clone();
           m.color.setHex(riderCfg.colors.accentHex);
           m.emissive.setHex(riderCfg.colors.accentHex);
-          m.emissiveIntensity = 1.6;
+          m.emissiveIntensity = 0.9;
           o.material = m;
         }
       }
@@ -731,11 +1076,15 @@ export class MotoFugaGame {
   private rebuildRivals(): void {
     if (!this.rivalTemplate) return;
 
-    // Remove previous rival meshes, blob shadows & dispose debug textures if roster is being rebuilt
+    // Remove previous rival meshes, blob shadows, grounded lights & dispose debug textures if roster is being rebuilt
     for (const prev of this.rivals) {
       if (prev.debugLabelTex) prev.debugLabelTex.dispose();
       this.scene.remove(prev.mesh);
       this.scene.remove(prev.blobShadow);
+      this.scene.remove(prev.underglow);
+      this.scene.remove(prev.headlightBeam);
+      this.scene.remove(prev.taillightPool);
+      this.scene.remove(prev.nitroTrailMesh);
     }
     this.rivals = [];
     this.rivalRosterRiderId = this.riderId;
@@ -760,7 +1109,7 @@ export class MotoFugaGame {
             const tinted = mat.clone();
             tinted.color.setHex(bikeHex);
             tinted.emissive.setHex(bikeHex);
-            tinted.emissiveIntensity = 0.38;
+            tinted.emissiveIntensity = 0.28;
             o.material = tinted;
           } else if (mat.name === 'RiderJacket' || mat.name === 'HawaiianShirt') {
             const jMat = mat.clone();
@@ -774,61 +1123,85 @@ export class MotoFugaGame {
             const acc = mat.clone();
             acc.color.setHex(accentHex);
             acc.emissive.setHex(accentHex);
-            acc.emissiveIntensity = 2.4;
+            acc.emissiveIntensity = 1.0;
             o.material = acc;
           }
         }
       });
 
-      // 1. Vibrant neon underglow pool beneath the rival bike
+      // 1. Soft radial gradient underglow pool grounded on the asphalt beneath the rival bike (never tilts with lean)
       const glowMat = new THREE.MeshBasicMaterial({
+        map: this.softRadialGlowTex,
+        color: accentHex,
+        transparent: true,
+        opacity: 0.26,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+        polygonOffset: true,
+        polygonOffsetFactor: -2,
+        polygonOffsetUnits: -2,
+      });
+      const underglow = new THREE.Mesh(this.rivalUnderglowGeo, glowMat);
+      underglow.scale.set(0.95, 1, 1.6);
+      this.scene.add(underglow);
+
+      // 1b. Soft additive front headlight cone & red taillight reflection grounded on the asphalt (shared materials)
+      const headlightBeam = new THREE.Mesh(this.blobShadowGeo, this.rivalHeadlightBeamMat);
+      headlightBeam.scale.set(4.2, 1, 10.6);
+      this.scene.add(headlightBeam);
+
+      const taillightPool = new THREE.Mesh(this.blobShadowGeo, this.rivalTaillightPoolMat);
+      taillightPool.scale.set(2.2, 1, 3.0);
+      this.scene.add(taillightPool);
+
+      // Soft red additive taillight glow sprite on the bike's tail for long-distance dark readability
+      const tailSprite = new THREE.Sprite(this.rivalTaillightSpriteMat);
+      tailSprite.position.set(0, 0.96, -1.10);
+      tailSprite.scale.set(0.85, 0.62, 1);
+      clone.add(tailSprite);
+
+      // 2. Twin compact glowing neon taillight ribbons tucked closely behind the bike tail
+      const trailMat = new THREE.MeshBasicMaterial({
         color: accentHex,
         transparent: true,
         opacity: 0.52,
         blending: THREE.AdditiveBlending,
         depthWrite: false,
       });
-      const underglow = new THREE.Mesh(this.rivalUnderglowGeo, glowMat);
-      underglow.position.set(0, 0.06, 0);
-      underglow.scale.set(0.85, 1, 1.55);
-      clone.add(underglow);
-
-      // 2. Twin glowing neon taillight ribbons trailing behind the bike
-      const trailMat = new THREE.MeshBasicMaterial({
-        color: accentHex,
-        transparent: true,
-        opacity: 0.65,
-        blending: THREE.AdditiveBlending,
-        depthWrite: false,
-      });
-      for (const tx of [-0.18, 0.18]) {
+      for (const tx of [-0.16, 0.16]) {
         const trail = new THREE.Mesh(this.rivalTrailGeo, trailMat);
-        trail.position.set(tx, 0.88, -2.05);
+        trail.position.set(tx, 0.86, -1.52);
         clone.add(trail);
       }
 
-      // 2b. Dedicated luminous nitro trail ribbon behind exhaust (red-orange for N1, electric blue for N2)
+      // 2b. Dedicated luminous nitro trail ribbon aligned to the track curve behind exhaust (red-orange for N1, electric blue for N2)
       const nitroTrailMat = new THREE.MeshBasicMaterial({
         color: 0xff5500,
         transparent: true,
-        opacity: 0.78,
+        opacity: 0.72,
         blending: THREE.AdditiveBlending,
         depthWrite: false,
       });
       const nitroTrailMesh = new THREE.Mesh(this.rivalNitroTrailGeo, nitroTrailMat);
-      nitroTrailMesh.position.set(0, 0.56, -1.15);
       nitroTrailMesh.visible = false;
-      clone.add(nitroTrailMesh);
+      this.scene.add(nitroTrailMesh);
 
       // 3. Floating overhead Rival Marker (inverted glowing chevron + ring)
       const markerGroup = new THREE.Group();
       const markerMat = new THREE.MeshBasicMaterial({
         color: accentHex,
         transparent: true,
-        opacity: 0.92,
+        opacity: 0.88,
+      });
+      const markerRingMat = new THREE.MeshBasicMaterial({
+        color: accentHex,
+        transparent: true,
+        opacity: 0.55,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
       });
       const cone = new THREE.Mesh(this.rivalMarkerConeGeo, markerMat);
-      const ring = new THREE.Mesh(this.rivalMarkerRingGeo, glowMat);
+      const ring = new THREE.Mesh(this.rivalMarkerRingGeo, markerRingMat);
       ring.position.y = 0.24;
       markerGroup.add(cone, ring);
       markerGroup.position.set(0, 2.35, 0);
@@ -896,11 +1269,16 @@ export class MotoFugaGame {
       this.scene.add(blobShadow);
 
       this.scene.add(clone);
+      const initS = 20;
+      const initCarriageCenter = this.track.getCarriagewayCenterAt(initS);
+      const initHalfSpan = (this.track.getRoadHalfWidthAt(initS) - this.track.getMedianHalfWidthAt(initS)) * 0.3;
+      const initLat = initCarriageCenter + char.preferredLaneOffset * initHalfSpan;
       this.rivals.push({
         character: char,
-        s: 20,
-        lateral: CARRIAGEWAY_CENTER + char.preferredLaneOffset * 4.8,
-        targetLateral: CARRIAGEWAY_CENTER + char.preferredLaneOffset * 4.8,
+        s: initS,
+        lateral: initLat,
+        lateralNorm: this.track.lateralToNormalized(initS, initLat),
+        targetLateral: initLat,
         height: 0,
         vy: 0,
         airborne: false,
@@ -937,7 +1315,10 @@ export class MotoFugaGame {
         nitroTrailMesh,
         nitroTrailMat,
         trailMat,
+        underglow,
         underglowMat: glowMat,
+        headlightBeam,
+        taillightPool,
         blobShadow,
         debugLabelSprite,
         debugLabelCanvas,
@@ -949,19 +1330,22 @@ export class MotoFugaGame {
   }
 
   private placeRivalsOnGrid(): void {
-    // Grid start for 5 rivals lined up in wider, more spaced-out MotoGP-style boxes ahead of the player
-    const gridSlots = [
-      { s: 40, lat: 5.8 },
-      { s: 34, lat: 12.6 },
-      { s: 28, lat: 5.8 },
-      { s: 22, lat: 12.6 },
-      { s: 16, lat: 5.8 },
-    ];
+    // Grid start for 5 rivals read exclusively from TrackConfig.startGrid.slots
+    const gridSlots = this.track.config.startGrid.slots;
     this.rivals.forEach((r, i) => {
-      const slot = gridSlots[i] ?? { s: 16 + i * 6, lat: CARRIAGEWAY_CENTER };
-      r.s = slot.s;
-      r.lateral = slot.lat;
-      r.targetLateral = CARRIAGEWAY_CENTER + r.character.preferredLaneOffset * 4.8;
+      const slot = gridSlots[i];
+      const s = slot ? slot.s : 16 + i * 6;
+      const latNorm = slot
+        ? slot.lateralNorm
+        : this.track.lateralToNormalized(s, this.track.getCarriagewayCenterAt(s));
+      const lat = this.track.normalizedToLateral(s, latNorm);
+      const carriageCenter = this.track.getCarriagewayCenterAt(s);
+      const halfSpan = (this.track.getRoadHalfWidthAt(s) - this.track.getMedianHalfWidthAt(s)) * 0.3;
+
+      r.s = s;
+      r.lateralNorm = latNorm;
+      r.lateral = lat;
+      r.targetLateral = carriageCenter + r.character.preferredLaneOffset * halfSpan;
       r.height = 0;
       r.vy = 0;
       r.airborne = false;
@@ -990,9 +1374,9 @@ export class MotoFugaGame {
       r.flameRight.visible = false;
       r.nitroTrailMesh.visible = false;
       r.trailMat.color.setHex(r.character.colors.accentHex);
-      r.trailMat.opacity = 0.65;
+      r.trailMat.opacity = 0.52;
       r.underglowMat.color.setHex(r.character.colors.accentHex);
-      r.underglowMat.opacity = 0.52;
+      r.underglowMat.opacity = 0.26;
       r.debugLabelLastKey = '';
       if (r.debugLabelSprite) {
         r.debugLabelSprite.visible = false;
@@ -1003,9 +1387,11 @@ export class MotoFugaGame {
   private setupTraffic(template: THREE.Group): void {
     // High-contrast bright white, pearl, silver, and light grey civilian car finishes so silhouettes pop clearly against dark asphalt
     const colors = [0xffffff, 0xf1f5f9, 0xe2e8f0, 0xd8e1eb, 0xf8fafc, 0xcbd5e1, 0xe6ecf4];
-    // Reduced traffic count (10 cars total: 5 oncoming on left carriageway, 5 forward on right carriageway)
-    const count = 10;
-    const lanes = [-13.0, -5.4, 5.4, 13.0];
+    // Density-based civilian traffic spacing read from TrackConfig.spawning.traffic
+    const cfg = this.track.config.spawning.traffic;
+    const usableLen = Math.max(100, this.track.totalLength - cfg.startOffsetMeters - cfg.endMarginMeters);
+    const count = Math.max(4, Math.round(usableLen / Math.max(40, cfg.spacingMeters)));
+    const lanesNorm = cfg.lanePatternNorm;
 
     // Reuse shared materials across all civilian traffic cars (zero duplicate per-car material allocations)
     const bodyMatCache = new Map<number, THREE.MeshStandardMaterial>();
@@ -1027,29 +1413,35 @@ export class MotoFugaGame {
             let tinted = bodyMatCache.get(hex);
             if (!tinted) {
               tinted = mat.clone();
+              tinted.userData.sharedTemplate = false;
               tinted.color.setHex(hex);
               tinted.metalness = 0.22;
               tinted.roughness = 0.28;
               tinted.emissive.setHex(hex);
               tinted.emissiveIntensity = 0.16;
               bodyMatCache.set(hex, tinted);
+              this.trafficBodyMats.push(tinted);
             }
             o.material = tinted;
           } else if (mat.name === 'CarTrim') {
             if (!sharedTrimMat) {
               sharedTrimMat = mat.clone();
+              sharedTrimMat.userData.sharedTemplate = false;
               sharedTrimMat.color.setHex(0x525a68);
               sharedTrimMat.roughness = 0.45;
+              this.trafficExtraMats.push(sharedTrimMat);
             }
             o.material = sharedTrimMat;
           } else if (mat.name === 'CarGlass') {
             if (!sharedGlassMat) {
               sharedGlassMat = mat.clone();
+              sharedGlassMat.userData.sharedTemplate = false;
               sharedGlassMat.color.setHex(0x2c3e5a);
               sharedGlassMat.metalness = 0.35;
               sharedGlassMat.roughness = 0.12;
               sharedGlassMat.emissive.setHex(0x261d38);
               sharedGlassMat.emissiveIntensity = 0.18;
+              this.trafficExtraMats.push(sharedGlassMat);
             }
             o.material = sharedGlassMat;
           }
@@ -1062,12 +1454,43 @@ export class MotoFugaGame {
       blobShadow.scale.set(3.0, 1, 5.6);
       clone.add(blobShadow);
 
-      const laneIdx = i % lanes.length;
-      const oncoming = laneIdx < 2; // Left two lanes oncoming, right two lanes forward
+      const laneIdx = i % lanesNorm.length;
+      const lateralNorm = lanesNorm[laneIdx];
+      const oncoming = lateralNorm < 0; // Left lanes oncoming, right lanes forward
+
+      if (oncoming) {
+        // Oncoming cars: twin warm-white/yellowish headlight glow sprites + pair of soft light cones on the asphalt ahead
+        for (const sx of [-0.64, 0.64]) {
+          const hlSprite = new THREE.Sprite(this.trafficHeadlightSpriteMat);
+          hlSprite.position.set(sx, 0.64, 2.24);
+          hlSprite.scale.set(1.55, 1.08, 1);
+          clone.add(hlSprite);
+
+          const beam = new THREE.Mesh(this.blobShadowGeo, this.trafficHeadlightBeamMat);
+          beam.position.set(sx * 1.08, 0.045, 8.4);
+          beam.scale.set(3.8, 1, 13.5);
+          clone.add(beam);
+        }
+      } else {
+        // Same-direction cars: twin soft red taillight glow sprites + subtle red reflection on asphalt behind
+        for (const sx of [-0.64, 0.64]) {
+          const tlSprite = new THREE.Sprite(this.trafficTaillightSpriteMat);
+          tlSprite.position.set(sx, 0.72, -2.22);
+          tlSprite.scale.set(1.05, 0.68, 1);
+          clone.add(tlSprite);
+        }
+        const tlPool = new THREE.Mesh(this.blobShadowGeo, this.trafficTaillightPoolMat);
+        tlPool.position.set(0, 0.045, -3.2);
+        tlPool.scale.set(2.8, 1, 3.2);
+        clone.add(tlPool);
+      }
+
+      const s = cfg.startOffsetMeters + (i / count) * usableLen;
       this.scene.add(clone);
       this.traffic.push({
-        s: 140 + (i / count) * (this.track.totalLength - 180),
-        lateral: lanes[laneIdx],
+        s,
+        lateralNorm,
+        lateral: this.track.normalizedToLateral(s, lateralNorm),
         speed: oncoming ? -(17.5 + (i % 3) * 2.5) : 20.0 + (i % 3) * 2.5,
         nearMissed: false,
         mesh: clone,
@@ -1076,45 +1499,61 @@ export class MotoFugaGame {
   }
 
   private setupPolice(template: THREE.Group): void {
-    // Pool of 3 rear-pursuit police interceptors sharing geometries & synchronized siren materials
-    const groundGlowGeo = new THREE.CircleGeometry(3.4, 20);
+    // Pool of 3 rear-pursuit police interceptors sharing geometries & synchronized soft-gradient siren materials
+    const groundGlowGeo = new THREE.PlaneGeometry(6.8, 6.8);
     groundGlowGeo.rotateX(-Math.PI / 2);
-    const haloGeo = new THREE.SphereGeometry(0.68, 12, 10);
-    const beaconGeo = new THREE.OctahedronGeometry(0.34, 0);
 
     const redGlowMat = new THREE.MeshBasicMaterial({
+      map: this.softRadialGlowTex,
       color: 0xff1a33,
       transparent: true,
-      opacity: 0.45,
+      opacity: 0.30,
       blending: THREE.AdditiveBlending,
       depthWrite: false,
+      polygonOffset: true,
+      polygonOffsetFactor: -2,
+      polygonOffsetUnits: -2,
     });
     const blueGlowMat = new THREE.MeshBasicMaterial({
+      map: this.softRadialGlowTex,
       color: 0x1a75ff,
       transparent: true,
-      opacity: 0.45,
+      opacity: 0.30,
       blending: THREE.AdditiveBlending,
       depthWrite: false,
+      polygonOffset: true,
+      polygonOffsetFactor: -2,
+      polygonOffsetUnits: -2,
     });
-    const redHaloMat = new THREE.MeshBasicMaterial({
+    const redHaloMat = new THREE.SpriteMaterial({
+      map: this.sirenHaloTex,
       color: 0xff2244,
       transparent: true,
-      opacity: 0.55,
+      opacity: 0.72,
       blending: THREE.AdditiveBlending,
       depthWrite: false,
     });
-    const blueHaloMat = new THREE.MeshBasicMaterial({
-      color: 0x2288ff,
+    const blueHaloMat = new THREE.SpriteMaterial({
+      map: this.sirenHaloTex,
+      color: 0x1e88ff,
       transparent: true,
-      opacity: 0.55,
+      opacity: 0.72,
       blending: THREE.AdditiveBlending,
       depthWrite: false,
     });
-    this.policeBeaconMat = new THREE.MeshBasicMaterial({
+    const beaconMat = new THREE.SpriteMaterial({
+      map: this.sirenHaloTex,
       color: 0xff2244,
       transparent: true,
-      opacity: 0.9,
+      opacity: 0.56,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
     });
+    this.policeGroundRedMat = redGlowMat;
+    this.policeGroundBlueMat = blueGlowMat;
+    this.policeRedHaloMat = redHaloMat;
+    this.policeBlueHaloMat = blueHaloMat;
+    this.policeBeaconMat = beaconMat;
 
     for (let i = 0; i < 3; i++) {
       const clone = template.clone(true);
@@ -1150,34 +1589,39 @@ export class MotoFugaGame {
 
       // Alternating red & blue siren light pools projected on the asphalt
       const redGlow = new THREE.Mesh(groundGlowGeo, redGlowMat);
-      redGlow.position.set(-1.1, 0.08, -0.2);
+      redGlow.position.set(-1.1, 0.06, -0.2);
       clone.add(redGlow);
 
       const blueGlow = new THREE.Mesh(groundGlowGeo, blueGlowMat);
-      blueGlow.position.set(1.1, 0.08, -0.2);
+      blueGlow.position.set(1.1, 0.06, -0.2);
       clone.add(blueGlow);
 
-      // Bright volumetric halo orbs over the roof lightbar so cruisers stand out
-      const redHalo = new THREE.Mesh(haloGeo, redHaloMat);
-      redHalo.position.set(-0.46, 1.66, -0.14);
+      // Soft radial-gradient additive siren glow sprites over the roof lightbar (zero hard dome/sphere edges)
+      const redHalo = new THREE.Sprite(redHaloMat);
+      redHalo.position.set(-0.46, 1.68, -0.14);
+      redHalo.scale.set(1.85, 1.85, 1);
       clone.add(redHalo);
 
-      const blueHalo = new THREE.Mesh(haloGeo, blueHaloMat);
-      blueHalo.position.set(0.46, 1.66, -0.14);
+      const blueHalo = new THREE.Sprite(blueHaloMat);
+      blueHalo.position.set(0.46, 1.68, -0.14);
+      blueHalo.scale.set(1.85, 1.85, 1);
       clone.add(blueHalo);
 
-      // Floating flashing police diamond beacon above cruiser
-      const beacon = new THREE.Mesh(beaconGeo, this.policeBeaconMat);
-      beacon.position.set(0, 2.75, -0.14);
+      // Soft atmospheric overhead siren flare sprite (replaces hard octahedron diamond)
+      const beacon = new THREE.Sprite(beaconMat);
+      beacon.position.set(0, 1.92, -0.14);
+      beacon.scale.set(2.35, 1.35, 1);
       clone.add(beacon);
 
       clone.visible = false;
       this.scene.add(clone);
+      const polInitNorm = i % 2 === 0 ? 5.4 / 17.2 : 13.0 / 17.2;
       this.police.push({
         state: 'inactive',
         active: false,
         s: -200,
-        lateral: i % 2 === 0 ? 5.4 : 13.0,
+        lateralNorm: polInitNorm,
+        lateral: this.track.normalizedToLateral(-200, polInitNorm),
         speed: 60,
         attackSide: i % 2 === 0 ? -1 : 1,
         attackTimer: 0,
@@ -1199,17 +1643,19 @@ export class MotoFugaGame {
     this.heliMainRotor = heli.getObjectByName('MainRotor') ?? null;
     this.heliTailRotor = heli.getObjectByName('TailRotor') ?? null;
 
-    // Visible volumetric-style spotlight cone pointing downward onto the highway
-    const coneGeo = new THREE.ConeGeometry(6.8, 24, 20, 1, true);
+    // Smooth volumetric-style spotlight cone pointing downward onto the highway (soft gradient, no banding/hard edge)
+    const coneGeo = new THREE.ConeGeometry(6.8, 24, 32, 1, true);
     coneGeo.translate(0, -12, 0);
     const coneMat = new THREE.MeshBasicMaterial({
+      map: this.spotlightConeTex,
       color: 0xfff2cc,
       transparent: true,
-      opacity: 0.14,
-      side: THREE.DoubleSide,
+      opacity: 0.24,
+      side: THREE.FrontSide,
       blending: THREE.AdditiveBlending,
       depthWrite: false,
     });
+    this.heliSpotMat = coneMat;
     this.heliSpotCone = new THREE.Mesh(coneGeo, coneMat);
     this.heliSpotCone.position.set(0, 0.5, 1.8);
     heli.add(this.heliSpotCone);
@@ -1221,13 +1667,13 @@ export class MotoFugaGame {
     const flareMat = new THREE.MeshStandardMaterial({
       color: 0xff2244,
       emissive: 0xff1e3c,
-      emissiveIntensity: 5.2,
+      emissiveIntensity: 1.8,
     });
     const tipGeo = new THREE.SphereGeometry(0.28, 8, 8);
     const tipMat = new THREE.MeshBasicMaterial({
       color: 0xffa8b8,
       transparent: true,
-      opacity: 0.92,
+      opacity: 0.88,
       blending: THREE.AdditiveBlending,
       depthWrite: false,
     });
@@ -1236,7 +1682,7 @@ export class MotoFugaGame {
     const ringMat = new THREE.MeshBasicMaterial({
       color: 0xff3b58,
       transparent: true,
-      opacity: 0.68,
+      opacity: 0.52,
       side: THREE.DoubleSide,
       blending: THREE.AdditiveBlending,
       depthWrite: false,
@@ -1332,27 +1778,55 @@ export class MotoFugaGame {
   }
 
   private setupPickups(template: THREE.Group): void {
-    const count = 18;
-    // Place pickups cleanly across wider lanes + occasional oncoming & beachfront sidewalk bonuses
-    const lanes = [5.0, 9.2, 13.4, 5.4, 12.8, -9.2, 19.4];
+    // Tone down nitro pickup emissiveIntensity once on the shared template to prevent blown-out white squares
+    template.traverse((o) => {
+      if (o instanceof THREE.Mesh) {
+        const mats = Array.isArray(o.material) ? o.material : [o.material];
+        for (const m of mats) {
+          const std = m as THREE.MeshStandardMaterial;
+          if (!std || typeof std.emissiveIntensity !== 'number') continue;
+          if (std.name === 'TurboGlow') {
+            std.emissiveIntensity = 1.05;
+          } else if (std.name === 'TurboCap') {
+            std.emissiveIntensity = 0.55;
+          } else if (std.emissiveIntensity > 1.2) {
+            std.emissiveIntensity = 1.0;
+          }
+        }
+      }
+    });
+
+    // Density-based nitro pickup distribution read from TrackConfig.spawning.nitroPickups
+    const cfg = this.track.config.spawning.nitroPickups;
+    const usableLen = Math.max(100, this.track.totalLength - cfg.startOffsetMeters - cfg.endMarginMeters);
+    const count = Math.max(4, Math.round(usableLen / Math.max(30, cfg.spacingMeters)));
+    const lanesNorm = cfg.lanePatternNorm;
     const haloGeo = new THREE.SphereGeometry(0.52, 12, 10);
     const haloMat = new THREE.MeshBasicMaterial({
       color: 0x44f4ff,
       transparent: true,
-      opacity: 0.48,
+      opacity: 0.28,
       blending: THREE.AdditiveBlending,
       depthWrite: false,
     });
+    this.pickupHaloGeo = haloGeo;
+    this.pickupHaloMat = haloMat;
     for (let i = 0; i < count; i++) {
       const clone = template.clone(true);
       const pulseHalo = new THREE.Mesh(haloGeo, haloMat);
       pulseHalo.visible = false;
       clone.add(pulseHalo);
       this.scene.add(clone);
+      const s = cfg.startOffsetMeters + (i / count) * usableLen;
+      const sample = this.track.sample(s, this.tmpSample);
+      const lateralNorm = lanesNorm[i % lanesNorm.length];
+      const maxAllowedLat = sample.roadHalfWidth + sample.sidewalkWidth - 1.2;
+      const lateral = Math.max(-maxAllowedLat, Math.min(maxAllowedLat, lateralNorm * sample.roadHalfWidth));
       this.pickups.push({
         id: i,
-        s: 65 + (i / count) * (this.track.totalLength - 85),
-        lateral: lanes[i % lanes.length],
+        s,
+        lateral,
+        lateralNorm: lateral / Math.max(1, sample.roadHalfWidth),
         active: true,
         respawnTimer: 0,
         pulseTimer: 0,
@@ -1399,12 +1873,26 @@ export class MotoFugaGame {
     const coneBodyGeo = new THREE.ConeGeometry(0.22, 0.78, 8);
     const coneStripeGeo = new THREE.CylinderGeometry(0.11, 0.16, 0.18, 8);
 
+    this.sidewalkPropMats.push(woodMat, whiteMat, metalMat, coneOrangeMat, ...canopyMats);
+    this.sidewalkPropGeos.push(
+      postGeo,
+      counterGeo,
+      roofGeo,
+      stripeGeo,
+      umbPoleGeo,
+      umbTopGeo,
+      chairBaseGeo,
+      chairBackGeo,
+      coneBaseGeo,
+      coneBodyGeo,
+      coneStripeGeo
+    );
+
     const makePropMesh = (kind: SidewalkPropKind, colorIdx: number): THREE.Group => {
       const g = new THREE.Group();
       const cMat = canopyMats[colorIdx % canopyMats.length];
 
       if (kind === 'barraca') {
-        // Beach kiosk / stall (barraca de praia) with counter, 4 bamboo posts & striped awning
         const counter = new THREE.Mesh(counterGeo, woodMat);
         counter.position.set(0, 0.48, 0);
         counter.castShadow = true;
@@ -1428,7 +1916,6 @@ export class MotoFugaGame {
         stripe.rotation.x = 0.08;
         g.add(stripe);
       } else if (kind === 'guardasol') {
-        // Beach umbrella (guarda-sol)
         const pole = new THREE.Mesh(umbPoleGeo, metalMat);
         pole.position.set(0, 1.12, 0);
         g.add(pole);
@@ -1437,7 +1924,6 @@ export class MotoFugaGame {
         top.castShadow = true;
         g.add(top);
       } else if (kind === 'cadeira') {
-        // Beach lounge chair (cadeira de praia)
         const base = new THREE.Mesh(chairBaseGeo, cMat);
         base.position.set(0, 0.30, 0);
         const back = new THREE.Mesh(chairBackGeo, whiteMat);
@@ -1445,7 +1931,6 @@ export class MotoFugaGame {
         back.rotation.x = -0.35;
         g.add(base, back);
       } else {
-        // Traffic cone (cone)
         const cBase = new THREE.Mesh(coneBaseGeo, coneOrangeMat);
         cBase.position.set(0, 0.04, 0);
         const cBody = new THREE.Mesh(coneBodyGeo, coneOrangeMat);
@@ -1457,26 +1942,33 @@ export class MotoFugaGame {
       return g;
     };
 
+    // Density-based sidewalk props read from TrackConfig.spawning.sidewalkProps (filtered by edgeType === 'beach_stalls')
+    const cfg = this.track.config.spawning.sidewalkProps;
     const kindsRight: SidewalkPropKind[] = ['barraca', 'guardasol', 'cadeira', 'guardasol', 'cone'];
     const sTemp = this.track.sample(0);
     const basis = new THREE.Matrix4();
     let id = 0;
 
-    // 40 props along the right beachfront sidewalk (calçada da praia)
-    const rightCount = 40;
-    for (let i = 0; i < rightCount; i++) {
-      const s = 48 + (i / rightCount) * (this.track.totalLength - 65);
-      const kind = kindsRight[i % kindsRight.length];
+    // Right beachfront sidewalk props spaced by rightSpacingMeters
+    const rightStep = Math.max(15, cfg.rightSpacingMeters);
+    const rightMaxS = this.track.totalLength - cfg.rightEndMarginMeters;
+    let rightIdx = 0;
+    for (let s = cfg.rightStartOffsetMeters; s < rightMaxS; s += rightStep) {
+      this.track.sample(s, sTemp);
+      if (sTemp.edgeType !== 'beach_stalls' || sTemp.hasTunnel) {
+        rightIdx++;
+        continue;
+      }
+      const kind = kindsRight[rightIdx % kindsRight.length];
       const lateral =
         kind === 'barraca'
-          ? ROAD_HALF_WIDTH + 3.4
+          ? sTemp.roadHalfWidth + 3.4
           : kind === 'cone'
-          ? ROAD_HALF_WIDTH + 1.3
-          : ROAD_HALF_WIDTH + 2.2 + ((i * 7) % 3) * 0.9;
+          ? sTemp.roadHalfWidth + 1.3
+          : sTemp.roadHalfWidth + 2.2 + ((rightIdx * 7) % 3) * 0.9;
       const radius = kind === 'barraca' ? 1.85 : kind === 'guardasol' ? 1.35 : 1.05;
 
-      const mesh = makePropMesh(kind, i);
-      this.track.sample(s, sTemp);
+      const mesh = makePropMesh(kind, rightIdx);
       const homePos = sTemp.pos
         .clone()
         .addScaledVector(sTemp.right, lateral)
@@ -1502,18 +1994,24 @@ export class MotoFugaGame {
         vel: new THREE.Vector3(),
         angVel: new THREE.Vector3(),
       });
+      rightIdx++;
     }
 
-    // 16 cones & umbrellas along the left (city) sidewalk
-    const leftCount = 16;
-    for (let i = 0; i < leftCount; i++) {
-      const s = 90 + (i / leftCount) * (this.track.totalLength - 110);
-      const kind: SidewalkPropKind = i % 3 === 0 ? 'guardasol' : 'cone';
-      const lateral = -(ROAD_HALF_WIDTH + (kind === 'cone' ? 1.4 : 2.9));
+    // Left (city) sidewalk cones & umbrellas spaced by leftSpacingMeters
+    const leftStep = Math.max(25, cfg.leftSpacingMeters);
+    const leftMaxS = this.track.totalLength - cfg.leftEndMarginMeters;
+    let leftIdx = 0;
+    for (let s = cfg.leftStartOffsetMeters; s < leftMaxS; s += leftStep) {
+      this.track.sample(s, sTemp);
+      if (sTemp.edgeType !== 'beach_stalls' || sTemp.hasTunnel) {
+        leftIdx++;
+        continue;
+      }
+      const kind: SidewalkPropKind = leftIdx % 3 === 0 ? 'guardasol' : 'cone';
+      const lateral = -(sTemp.roadHalfWidth + (kind === 'cone' ? 1.4 : 2.9));
       const radius = kind === 'guardasol' ? 1.35 : 1.05;
 
-      const mesh = makePropMesh(kind, i + 2);
-      this.track.sample(s, sTemp);
+      const mesh = makePropMesh(kind, leftIdx + 2);
       const homePos = sTemp.pos
         .clone()
         .addScaledVector(sTemp.right, lateral)
@@ -1539,6 +2037,7 @@ export class MotoFugaGame {
         vel: new THREE.Vector3(),
         angVel: new THREE.Vector3(),
       });
+      leftIdx++;
     }
   }
 
@@ -1715,10 +2214,126 @@ export class MotoFugaGame {
     this.callbacks.onHudUpdate(this.getSnapshot());
   }
 
+  private clearTrackEntities(): void {
+    // 1. Dispose previous track 3D worldGroup, InstancedMeshes, skyDome & PMREM environment
+    this.track.dispose(this.scene);
+
+    // 2. Remove traffic cars and dispose their non-template cloned materials
+    for (const t of this.traffic) {
+      this.scene.remove(t.mesh);
+    }
+    this.traffic = [];
+    for (const mat of this.trafficBodyMats) mat.dispose();
+    this.trafficBodyMats = [];
+    for (const mat of this.trafficExtraMats) mat.dispose();
+    this.trafficExtraMats = [];
+
+    // 3. Remove nitro pickups and dispose shared halo geometry/material
+    for (const pk of this.pickups) {
+      this.scene.remove(pk.mesh);
+    }
+    this.pickups = [];
+    if (this.pickupHaloGeo) {
+      this.pickupHaloGeo.dispose();
+      this.pickupHaloGeo = null;
+    }
+    if (this.pickupHaloMat) {
+      this.pickupHaloMat.dispose();
+      this.pickupHaloMat = null;
+    }
+
+    // 4. Remove destructible sidewalk props and dispose their geometries & materials
+    for (const pr of this.sidewalkProps) {
+      this.scene.remove(pr.mesh);
+    }
+    this.sidewalkProps = [];
+    for (const geo of this.sidewalkPropGeos) geo.dispose();
+    this.sidewalkPropGeos = [];
+    for (const mat of this.sidewalkPropMats) mat.dispose();
+    this.sidewalkPropMats = [];
+  }
+
+  private applyBaseTheme(): void {
+    const theme = this.track.config.theme;
+    if (this.scene.fog instanceof THREE.FogExp2) {
+      this.scene.fog.color.setHex(theme.fog.color);
+      this.scene.fog.density = theme.fog.density;
+    }
+    this.hemiLight.color.setHex(theme.lighting.hemisphereSky);
+    this.hemiLight.groundColor.setHex(theme.lighting.hemisphereGround);
+    this.hemiLight.intensity = theme.lighting.hemisphereIntensity;
+    this.sunLight.color.setHex(theme.lighting.sunColor);
+    this.sunLight.intensity = theme.lighting.sunIntensity;
+    this.renderer.toneMappingExposure = theme.lighting.toneMappingExposure;
+  }
+
+  private applyTimeOfDay(lapProgress: number): void {
+    const state = this.track.updateTimeOfDay(
+      lapProgress,
+      this.scene,
+      this.hemiLight,
+      this.sunLight,
+      this.renderer
+    );
+    this.timeOfDayPhase = state.phase;
+    this.timeOfDayBlend = state.blend;
+    this.timeOfDayNightFactor = state.nightFactor;
+
+    // Boost vehicle headlights, taillights, and subtle traffic body fill for dusk/night/tunnel legibility
+    const nf = state.nightFactor;
+    const envDark = Math.max(nf, this.playerTunnelVisualMix);
+    this.sharedHeadlightMat.emissiveIntensity = 1.25 + envDark * 1.15;
+    this.sharedTaillightMat.emissiveIntensity = 1.3 + envDark * 1.15;
+    this.sharedTaillightAmberMat.emissiveIntensity = 1.0 + envDark * 0.65;
+    const bodyEmissive = 0.16 + nf * 0.16;
+    for (const mat of this.trafficBodyMats) {
+      mat.emissiveIntensity = bodyEmissive;
+    }
+  }
+
+  public setTrack(trackId: string): void {
+    if (!this.loadedAssets) return;
+    const nextTrack = new TrackSystem(trackId);
+    if (nextTrack.config.id === this.track.config.id) {
+      nextTrack.dispose(this.scene);
+      return;
+    }
+
+    // Safely clean up previous track 3D groups, InstancedMeshes, pickups, props, traffic, fog & lighting
+    this.clearTrackEntities();
+    this.track = nextTrack;
+    this.applyBaseTheme();
+
+    const assets = this.loadedAssets;
+    this.track.buildEnvironment(
+      this.scene,
+      this.renderer,
+      assets.asphaltTex,
+      assets.buildingTex,
+      assets.palmScene,
+      assets.rampTruckScene,
+      assets.policeScene
+    );
+    this.setupTraffic(assets.carScene);
+    this.setupPickups(assets.turboScene);
+    this.setupSidewalkProps();
+
+    this.resetRaceState(false);
+    this.updateTitleCamera(this.elapsedTime);
+    this.callbacks.onHudUpdate(this.getSnapshot());
+  }
+
   private resetRaceState(activeRace: boolean): void {
-    // Player lines up in slot 6 of the staggered starting grid facing the JUNIORS MOTO RACING gantry
-    this.pS = 10;
-    this.pLateral = 12.6;
+    // Restore base theme & time-of-day to lap 1 start (prevents leftover night fog/lighting after restart)
+    this.applyBaseTheme();
+    this.applyTimeOfDay(0);
+
+    // Player lines up in the final slot of the staggered starting grid read from TrackConfig.startGrid
+    const slots = this.track.config.startGrid.slots;
+    const playerSlot = slots[slots.length - 1] ?? { s: 10, lateralNorm: 12.6 / 17.2 };
+    this.pS = playerSlot.s;
+    this.pLateralNorm = playerSlot.lateralNorm;
+    this.pLateral = this.track.normalizedToLateral(this.pS, this.pLateralNorm);
     this.pLatVel = 0;
     this.pHeight = 0;
     this.pVy = 0;
@@ -1752,6 +2367,15 @@ export class MotoFugaGame {
     this.pLastLapAnnounced = 1;
     this.pPos = 6;
     this.heliFlareTimer = 3.5;
+    this.heliTunnelState = 'pursuing';
+    this.heliExitTimer = 0;
+    this.heliAudioLevel = 0.85;
+    this.tunnelAudioMix = 0;
+    this.playerInTunnel = false;
+    this.playerTunnelVisualMix = 0;
+    if (this.heliGroup) this.heliGroup.visible = true;
+    if (this.heliSpotCone) this.heliSpotCone.visible = true;
+    if (this.heliSpotMat) this.heliSpotMat.opacity = 0.24;
 
     // Starting grid countdown (brief 3-2-1-JÁ! sequence)
     this.countdownTimer = activeRace ? 2.4 : 0;
@@ -1771,7 +2395,8 @@ export class MotoFugaGame {
       p.state = 'inactive';
       p.active = false;
       p.s = this.pS - 120;
-      p.lateral = i % 2 === 0 ? 5.4 : 13.0;
+      p.lateralNorm = i % 2 === 0 ? 5.4 / 17.2 : 13.0 / 17.2;
+      p.lateral = this.track.normalizedToLateral(p.s, p.lateralNorm);
       p.speed = 54;
       p.attackSide = i % 2 === 0 ? -1 : 1;
       p.attackTimer = 0;
@@ -1788,6 +2413,11 @@ export class MotoFugaGame {
       p.mesh.visible = true;
       p.mesh.scale.setScalar(1);
       if (p.pulseHalo) p.pulseHalo.visible = false;
+    }
+
+    for (const sp of this.sparks) {
+      sp.life = 0;
+      sp.mesh.visible = false;
     }
 
     for (const ep of this.energyParticles) {
@@ -1826,7 +2456,8 @@ export class MotoFugaGame {
 
   private addWanted(amount: number): void {
     const prevLevel = this.getWantedLevel();
-    this.pWanted = Math.min(100, this.pWanted + amount);
+    const rate = this.track.config.wantedGainRate ?? 1.0;
+    this.pWanted = Math.min(100, this.pWanted + amount * rate);
     this.pWantedDecayDelay = 8.0;
     // Speed up next police spawn when wanted spikes
     const wantedNorm = this.pWanted / 100;
@@ -1872,6 +2503,9 @@ export class MotoFugaGame {
         this.updateTitleCamera(this.elapsedTime * 0.65);
       }
 
+      // Keep sky dome centered on camera so large circuits never clip the sky sphere
+      this.track.updateSkyCenter(this.camera.position);
+
       // Keep shadow frustum centered on player bike
       this.sunLight.position.set(
         this.playerRoot.position.x - 36,
@@ -1881,7 +2515,7 @@ export class MotoFugaGame {
       this.sunLight.target.position.copy(this.playerRoot.position);
       this.sunLight.target.updateMatrixWorld();
 
-      this.composer.render();
+      this.renderer.render(this.scene, this.camera);
 
       this.hudEmitTimer += rawDt;
       if (this.hudEmitTimer >= 0.05) {
@@ -1901,12 +2535,16 @@ export class MotoFugaGame {
         this.stepAmbientWorld(FIXED_DT);
       }
     }
+    if (this.screen === 'playing') {
+      this.snapChaseCamera();
+    }
     this.callbacks.onHudUpdate(this.getSnapshot());
   }
 
   private stepAmbientWorld(dt: number): void {
     for (const t of this.traffic) {
       t.s = this.track.wrapS(t.s + t.speed * dt);
+      t.lateral = this.track.normalizedToLateral(t.s, t.lateralNorm);
     }
     this.syncVisuals(dt);
   }
@@ -1992,7 +2630,9 @@ export class MotoFugaGame {
     const bikeCfg = this.getActiveBike();
     const speedStatMult = bikeCfg.maxSpeedMult * riderCfg.topSpeedMod;
     const handlingStatMult = bikeCfg.steerMult * riderCfg.handlingMod;
-    const onSidewalk = Math.abs(this.pLateral) > ROAD_HALF_WIDTH;
+    const curSample = this.track.sample(this.pS, this.tmpSample);
+    this.pLateral = this.pLateralNorm * curSample.roadHalfWidth;
+    const onSidewalk = Math.abs(this.pLateral) > curSample.roadHalfWidth;
 
     // 1. Two-Tier Nitro activation (Short tap = 25% red burst; Double-tap or Long press = all nitro, >50% blue super boost)
     const LONG_PRESS_SEC = 0.28;
@@ -2057,11 +2697,11 @@ export class MotoFugaGame {
     }
 
     // 2. Longitudinal speed & acceleration (subtly calmer pace + gentle uphill/downhill slope physics)
-    const curSample = this.track.sample(this.pS, this.tmpSample);
     const slopeSin = Math.sin(curSample.slopeAngle); // >0 uphill (subida), <0 downhill (descida)
     const slopeTopSpeedMult = this.pAirborne ? 1.0 : 1.0 - slopeSin * 1.45;
 
-    const sidewalkSpeedMult = onSidewalk ? bikeCfg.sidewalkGrip : 1.0;
+    const sidewalkSpeedMult =
+      onSidewalk && curSample.edgeType === 'beach_stalls' ? bikeCfg.sidewalkGrip : 1.0;
     const baseMaxSpeed = this.pNitroMode === 'blue' ? 85 : this.pNitroMode === 'red' ? 71 : PLAYER_BASE_NORMAL_SPEED;
     const baseAccel = this.pNitroMode === 'blue' ? 51 : this.pNitroMode === 'red' ? 36 : PLAYER_BASE_NORMAL_ACCEL;
     const maxSpeed = baseMaxSpeed * speedStatMult * sidewalkSpeedMult * slopeTopSpeedMult;
@@ -2120,17 +2760,28 @@ export class MotoFugaGame {
     const targetDrift = this.pDrifting ? -inp.steer * 0.30 : 0;
     this.pDriftAngle += (targetDrift - this.pDriftAngle) * Math.min(1, dt * 9);
 
-    // Advance along track spline
+    // Advance along track spline & sample current segment width at new s
     this.pS += this.pSpeed * dt;
+    const pSampleAfter = this.track.sample(this.pS, this.tmpSample);
+    const pRoadHalfW = pSampleAfter.roadHalfWidth;
+    const pMedianHalfW = pSampleAfter.medianHalfWidth;
+    const pSidewalkW = pSampleAfter.sidewalkWidth;
 
-    // 4. Outer sidewalk guardrails (allow riding freely onto both sidewalks!) & Central Median bounce
-    const maxLat = ROAD_HALF_WIDTH + SIDEWALK_WIDTH - 0.85;
+    // 4. Outer sidewalk guardrails (sliding collision on viaducts/tunnels; standard bounce on beach rails) & Central Median bounce
+    const isSlidingRail =
+      pSampleAfter.edgeType === 'guardrail' ||
+      pSampleAfter.edgeType === 'bridge' ||
+      pSampleAfter.edgeType === 'tunnel_wall' ||
+      pSampleAfter.hasTunnel;
+    const maxLat = pRoadHalfW + pSidewalkW - 0.85;
     if (this.pLateral < -maxLat) {
       this.pLateral = -maxLat;
       if (this.pLatVel < -1.5) {
-        this.pLatVel = Math.max(4.5, -this.pLatVel * 0.55);
-        this.pSpeed *= 0.95;
-        this.pShake = 0.3;
+        this.pLatVel = isSlidingRail
+          ? Math.max(1.8, -this.pLatVel * 0.25)
+          : Math.max(4.5, -this.pLatVel * 0.55);
+        this.pSpeed *= isSlidingRail ? 0.975 : 0.95;
+        this.pShake = isSlidingRail ? 0.18 : 0.3;
         this.emitSparks(this.playerRoot.position, 6, 6);
         if (this.pBounceCooldown <= 0) {
           this.audio.playBounce();
@@ -2140,9 +2791,11 @@ export class MotoFugaGame {
     } else if (this.pLateral > maxLat) {
       this.pLateral = maxLat;
       if (this.pLatVel > 1.5) {
-        this.pLatVel = Math.min(-4.5, -this.pLatVel * 0.55);
-        this.pSpeed *= 0.95;
-        this.pShake = 0.3;
+        this.pLatVel = isSlidingRail
+          ? Math.min(-1.8, -this.pLatVel * 0.25)
+          : Math.min(-4.5, -this.pLatVel * 0.55);
+        this.pSpeed *= isSlidingRail ? 0.975 : 0.95;
+        this.pShake = isSlidingRail ? 0.18 : 0.3;
         this.emitSparks(this.playerRoot.position, 6, 6);
         if (this.pBounceCooldown <= 0) {
           this.audio.playBounce();
@@ -2152,8 +2805,8 @@ export class MotoFugaGame {
     }
 
     // Physical central median bounce when grounded and not in a crossing gap
-    const medianBound = MEDIAN_HALF_WIDTH + 0.65;
-    if (!this.pAirborne && this.pHeight < 0.48 && !this.track.isMedianGap(this.pS)) {
+    const medianBound = pSampleAfter.hasMedian ? pMedianHalfW + 0.65 : 0;
+    if (medianBound > 0 && !this.pAirborne && this.pHeight < 0.48 && !this.track.isMedianGap(this.pS)) {
       if (Math.abs(this.pLateral) < medianBound) {
         const pushRight = prevLateral >= 0;
         this.pLateral = pushRight ? medianBound : -medianBound;
@@ -2173,8 +2826,8 @@ export class MotoFugaGame {
     // Lightweight visual-only scrape sparks when grinding along central median, sidewalk curb, or outer guardrail
     if (!this.pAirborne && this.pSpeed > 18) {
       const absLat = Math.abs(this.pLateral);
-      const scrapingMedian = !this.track.isMedianGap(this.pS) && absLat <= medianBound + 0.55;
-      const scrapingSidewalkCurb = Math.abs(absLat - ROAD_HALF_WIDTH) < 0.42;
+      const scrapingMedian = medianBound > 0 && !this.track.isMedianGap(this.pS) && absLat <= medianBound + 0.55;
+      const scrapingSidewalkCurb = Math.abs(absLat - pRoadHalfW) < 0.42;
       const scrapingRail = absLat >= maxLat - 0.35;
       if ((scrapingMedian || scrapingSidewalkCurb || scrapingRail) && Math.random() < 0.5) {
         const sparkSide = scrapingMedian
@@ -2186,15 +2839,15 @@ export class MotoFugaGame {
           : -0.45;
         this.tmpVec
           .copy(this.playerRoot.position)
-          .addScaledVector(curSample.right, sparkSide)
-          .addScaledVector(curSample.up, 0.22);
+          .addScaledVector(pSampleAfter.right, sparkSide)
+          .addScaledVector(pSampleAfter.up, 0.22);
         this.emitSparks(this.tmpVec, 2, 4.2);
       }
     }
 
     // 5. Semi-Truck Stunt Ramps & Sidewalk Ground Elevation + Mid-Air Pitching Mechanic
     const wrappedS = this.track.wrapS(this.pS);
-    let rampFloor = Math.abs(this.pLateral) > ROAD_HALF_WIDTH ? 0.11 : 0;
+    let rampFloor = Math.abs(this.pLateral) > pRoadHalfW ? 0.11 : 0;
     for (const r of this.track.ramps) {
       const ds = this.signedTrackDelta(wrappedS, r.s);
       if (Math.abs(ds) <= r.length * 0.52 && Math.abs(this.pLateral - r.lateral) <= r.width * 0.52) {
@@ -2331,24 +2984,35 @@ export class MotoFugaGame {
     }
 
     // 7. Update Rival Racers (relative speed, archetype-driven overtaking/dodging, pickup/ramp seeking, nitro & ramp jumps, 3-tier smooth rubber-banding)
-    const minRivalLat = MEDIAN_HALF_WIDTH + 1.6;
-    const maxRivalLat = ROAD_HALF_WIDTH - 1.6;
-    const rightLanes = [4.4, 7.6, 10.8, 14.0];
-    const leftLanes = [-13.4, -9.2, -5.0];
-
-    const clampRivalToSide = (lat: number, oncoming: boolean, allowMedianCross: boolean): number => {
-      if (allowMedianCross) {
-        return Math.max(-maxRivalLat, Math.min(maxRivalLat, lat));
-      }
-      return oncoming
-        ? Math.max(-maxRivalLat, Math.min(-minRivalLat, lat))
-        : Math.max(minRivalLat, Math.min(maxRivalLat, lat));
-    };
+    const rightLanes = [0, 0, 0, 0];
+    const leftLanes = [0, 0, 0];
 
     for (let ri = 0; ri < this.rivals.length; ri++) {
       const r = this.rivals[ri];
       const ch = r.character;
       const arch = ch.archetype;
+      const rSample = this.track.sample(r.s, this.tmpSample2);
+      const rRoadHalfW = rSample.roadHalfWidth;
+      const rMedianHalfW = rSample.medianHalfWidth;
+      const rCarriageCenter = (rRoadHalfW + rMedianHalfW) * 0.5;
+      const minRivalLat = rMedianHalfW + 1.6;
+      const maxRivalLat = Math.max(minRivalLat + 1.0, rRoadHalfW - 1.6);
+      for (let li = 0; li < RIVAL_RIGHT_LANE_NORMS.length; li++) {
+        rightLanes[li] = Math.max(minRivalLat, Math.min(maxRivalLat, RIVAL_RIGHT_LANE_NORMS[li] * rRoadHalfW));
+      }
+      for (let li = 0; li < RIVAL_LEFT_LANE_NORMS.length; li++) {
+        leftLanes[li] = Math.max(-maxRivalLat, Math.min(-minRivalLat, RIVAL_LEFT_LANE_NORMS[li] * rRoadHalfW));
+      }
+      const clampRivalToSide = (lat: number, oncoming: boolean, allowMedianCross: boolean): number => {
+        if (allowMedianCross) {
+          return Math.max(-maxRivalLat, Math.min(maxRivalLat, lat));
+        }
+        return oncoming
+          ? Math.max(-maxRivalLat, Math.min(-minRivalLat, lat))
+          : Math.max(minRivalLat, Math.min(maxRivalLat, lat));
+      };
+
+      r.lateral = r.lateralNorm * rRoadHalfW;
       const prevS = r.s;
       const prevLat = r.lateral;
       const rWrapped = this.track.wrapS(r.s);
@@ -2517,7 +3181,7 @@ export class MotoFugaGame {
             // Saves bar for Super Nitro blue (>50%) on speed recoveries or final lap (3/3); uses 25% only if far behind
             const needsRecovery =
               (r.recentCurveTimer > 0 || r.recentDodgeTimer > 0) && r.speed < baseCruiseSpeed * 0.96;
-            const finalLapPush = rivalLap >= TOTAL_LAPS;
+            const finalLapPush = rivalLap >= this.track.laps;
             const farBehind = gap > 55;
             if (r.nitro > 50 && (needsRecovery || finalLapPush || farBehind || r.nitro >= 92)) {
               fireLevel = 2;
@@ -2637,9 +3301,10 @@ export class MotoFugaGame {
         Math.max(-2.1, Math.min(2.1, lookSample.curvature * 520)) *
         (arch === 'tecnico' ? 1.15 : arch === 'constante' ? 0.65 : 0.9);
 
+      const carriageSpan = Math.max(4, rRoadHalfW - rMedianHalfW);
       const prefLat = r.oncoming
-        ? -CARRIAGEWAY_CENTER + ch.preferredLaneOffset * 3.8 + subtleVariation
-        : CARRIAGEWAY_CENTER + ch.preferredLaneOffset * 4.8 + subtleVariation + apexBias;
+        ? -rCarriageCenter + ch.preferredLaneOffset * (carriageSpan * 0.2375) + subtleVariation
+        : rCarriageCenter + ch.preferredLaneOffset * (carriageSpan * 0.3) + subtleVariation + apexBias;
       const clampedPrefLat = clampRivalToSide(prefLat, r.oncoming, false);
 
       const activeLanes = r.oncoming ? leftLanes : rightLanes;
@@ -2942,6 +3607,7 @@ export class MotoFugaGame {
             other.oncoming,
             this.track.isMedianGap(other.s)
           );
+          other.lateralNorm = this.track.lateralToNormalized(other.s, other.lateral);
         }
       }
 
@@ -2962,11 +3628,14 @@ export class MotoFugaGame {
           this.pBounceCooldown = 0.28;
         }
       }
+
+      r.lateralNorm = this.track.lateralToNormalized(r.s, r.lateral);
     }
 
     // 8. Civilian Traffic: Near-Miss, Graze (slowdown + wanted), Direct Collision (respawn + wanted)
     for (const t of this.traffic) {
       t.s = this.track.wrapS(t.s + t.speed * dt);
+      t.lateral = this.track.normalizedToLateral(t.s, t.lateralNorm);
       const ds = this.signedTrackDelta(wrappedS, t.s);
       const absDs = Math.abs(ds);
       const dl = this.pLateral - t.lateral;
@@ -3001,8 +3670,8 @@ export class MotoFugaGame {
           this.audio.playNearMiss();
           this.tmpVec
             .copy(this.playerRoot.position)
-            .addScaledVector(curSample.right, dl >= 0 ? -0.55 : 0.55)
-            .addScaledVector(curSample.up, 0.45);
+            .addScaledVector(pSampleAfter.right, dl >= 0 ? -0.55 : 0.55)
+            .addScaledVector(pSampleAfter.up, 0.45);
           this.emitSparks(this.tmpVec, 8, 5.5);
           this.callbacks.onCallout('FINO! +NITRO', 'cyan');
         }
@@ -3035,12 +3704,15 @@ export class MotoFugaGame {
         slot.state = 'chasing';
         // Spawn behind the player, always travelling forward in the same direction!
         slot.s = this.pS - (46 + Math.random() * 18);
+        const polRoadHalfW = this.track.getRoadHalfWidthAt(slot.s);
+        const polMedianHalfW = this.track.getMedianHalfWidthAt(slot.s);
         const onRight = this.pLateral >= 0;
-        const minL = onRight ? MEDIAN_HALF_WIDTH + 2.2 : -(ROAD_HALF_WIDTH - 2.2);
-        const maxL = onRight ? ROAD_HALF_WIDTH - 2.2 : -(MEDIAN_HALF_WIDTH + 2.2);
+        const minL = onRight ? polMedianHalfW + 2.2 : -(polRoadHalfW - 2.2);
+        const maxL = onRight ? polRoadHalfW - 2.2 : -(polMedianHalfW + 2.2);
         slot.attackSide = Math.random() < 0.5 ? -1 : 1;
         const spawnLat = this.pLateral + slot.attackSide * 3.8;
         slot.lateral = Math.max(minL, Math.min(maxL, spawnLat));
+        slot.lateralNorm = this.track.lateralToNormalized(slot.s, slot.lateral);
         slot.speed = Math.max(this.pSpeed + 10 + aggressiveness * 7, 52);
         slot.attackTimer = 0;
         slot.ramCooldown = 0;
@@ -3055,8 +3727,6 @@ export class MotoFugaGame {
     }
 
     let nearestPoliceDist = 999;
-    const minPolLatRight = MEDIAN_HALF_WIDTH + 2.1;
-    const maxPolLatRight = ROAD_HALF_WIDTH - 2.1;
 
     for (let i = 0; i < this.police.length; i++) {
       const p = this.police[i];
@@ -3064,14 +3734,19 @@ export class MotoFugaGame {
       if (p.ramCooldown > 0) p.ramCooldown = Math.max(0, p.ramCooldown - dt);
       if (p.stunTimer > 0) p.stunTimer = Math.max(0, p.stunTimer - dt);
 
+      const pPolRoadHalfW = this.track.getRoadHalfWidthAt(p.s);
+      const pPolMedianHalfW = this.track.getMedianHalfWidthAt(p.s);
+      const pPolCarriageCenter = (pPolRoadHalfW + pPolMedianHalfW) * 0.5;
+      p.lateral = p.lateralNorm * pPolRoadHalfW;
+
       const relS = p.s - this.pS; // < 0 means behind player, > 0 means ahead of player
       const absDist = Math.abs(relS);
       if (absDist < nearestPoliceDist) nearestPoliceDist = absDist;
 
       // Stay on the active carriageway (usually right-hand forward carriageway, or follow player if on left)
-      const followLeft = this.pLateral < -MEDIAN_HALF_WIDTH;
-      const minLat = followLeft ? -(ROAD_HALF_WIDTH - 2.1) : minPolLatRight;
-      const maxLat = followLeft ? -(MEDIAN_HALF_WIDTH + 2.1) : maxPolLatRight;
+      const followLeft = this.pLateral < -pPolMedianHalfW;
+      const minLat = followLeft ? -(pPolRoadHalfW - 2.1) : pPolMedianHalfW + 2.1;
+      const maxLat = followLeft ? -(pPolMedianHalfW + 2.1) : pPolRoadHalfW - 2.1;
 
       let targetSpeed = this.pSpeed;
       let desiredLat = p.lateral;
@@ -3117,7 +3792,7 @@ export class MotoFugaGame {
       } else if (p.state === 'evaded') {
         // Fall behind and despawn cleanly
         targetSpeed = Math.max(18, this.pSpeed - 22);
-        desiredLat = followLeft ? -CARRIAGEWAY_CENTER : CARRIAGEWAY_CENTER;
+        desiredLat = followLeft ? -pPolCarriageCenter : pPolCarriageCenter;
         latResponsiveness = 1.8;
         if (relS < -68 || relS > 95) {
           p.state = 'inactive';
@@ -3180,7 +3855,10 @@ export class MotoFugaGame {
           const dlR = Math.abs(p.lateral - r.lateral);
           if (dsR < 3.2 && dlR < 1.85) {
             const push = r.lateral >= p.lateral ? 1 : -1;
-            r.lateral = Math.max(minRivalLat, Math.min(maxRivalLat, r.lateral + push * 1.35));
+            const rMin = this.track.getMedianHalfWidthAt(r.s) + 1.6;
+            const rMax = Math.max(rMin + 1.0, this.track.getRoadHalfWidthAt(r.s) - 1.6);
+            r.lateral = Math.max(rMin, Math.min(rMax, r.lateral + push * 1.35));
+            r.lateralNorm = this.track.lateralToNormalized(r.s, r.lateral);
             r.speed *= 0.88;
             p.lateral = Math.max(minLat, Math.min(maxLat, p.lateral - push * 1.25));
             p.speed = Math.max(18, p.speed * 0.62);
@@ -3209,7 +3887,7 @@ export class MotoFugaGame {
           this.triggerDirectCrash('VIATURA TE FECHOU!');
         } else if (absDist < 3.05 && absDl < 1.85) {
           // Survivable lateral slam / sideswipe
-          const nearMedian = this.pLateral >= 0 && this.pLateral < MEDIAN_HALF_WIDTH + 2.4;
+          const nearMedian = this.pLateral >= 0 && this.pLateral < pPolMedianHalfW + 2.4;
           const push = nearMedian ? 1 : this.pLateral >= p.lateral ? 1 : -1;
           this.pLatVel = push * (8.5 + aggressiveness * 2.8);
           this.pLateral += push * 0.72;
@@ -3223,11 +3901,22 @@ export class MotoFugaGame {
           this.callbacks.onCallout('INVESTIDA POLICIAL!', 'warn');
         }
       }
+
+      p.lateralNorm = this.track.lateralToNormalized(p.s, p.lateral);
     }
 
     // 10. Helicopter Flare Drops (-25% Nitro on hit!) with rising/fading smoke trail
+    // Strictly respect allowHelicopter & tunnel exclusion zones
+    const tunnelInfo = this.track.queryTunnelAt(this.pS, 55);
+    this.playerInTunnel = tunnelInfo.inTunnel;
     this.heliFlareTimer -= dt;
-    if (this.heliFlareTimer <= 0 && this.pSpeed > 22) {
+    if (
+      this.heliFlareTimer <= 0 &&
+      this.pSpeed > 22 &&
+      pSampleAfter.allowHelicopter &&
+      !tunnelInfo.inTunnel &&
+      tunnelInfo.distToEntrance > 60
+    ) {
       this.heliFlareTimer = 5.2 + Math.random() * 2.4;
       this.dropHelicopterFlare(wrappedS);
     }
@@ -3274,6 +3963,15 @@ export class MotoFugaGame {
       }
     }
 
+    // Keep player's normalized lateral coordinate synced after all collision/bounce adjustments
+    this.pLateralNorm = this.track.lateralToNormalized(this.pS, this.pLateral);
+
+    // Smooth per-segment atmosphere transition (FogExp2 & skyTint) when configured
+    this.track.updateAtmosphere(dt, this.pS, this.scene);
+
+    // Continuous timeOfDay progression across laps (fixed sunset on Track 1, sunset -> dusk -> neon_night on Track 2)
+    this.applyTimeOfDay(this.pS / Math.max(1, this.track.totalLength));
+
     // 11. Race Position, Laps, Finish check
     const speedKmh = Math.round(this.pSpeed * 3.6);
     if (speedKmh > this.pTopSpeedKmh) this.pTopSpeedKmh = speedKmh;
@@ -3285,17 +3983,18 @@ export class MotoFugaGame {
     }
     this.pPos = 1 + aheadCount;
 
+    const totalLaps = this.track.laps;
     const currentLap = Math.floor(this.pS / this.track.totalLength) + 1;
-    if (currentLap > this.pLastLapAnnounced && currentLap <= TOTAL_LAPS) {
+    if (currentLap > this.pLastLapAnnounced && currentLap <= totalLaps) {
       this.pLastLapAnnounced = currentLap;
-      if (currentLap === TOTAL_LAPS) {
+      if (currentLap === totalLaps) {
         this.callbacks.onCallout('ÚLTIMA VOLTA!', 'gold');
       } else {
-        this.callbacks.onCallout(`VOLTA ${currentLap} / ${TOTAL_LAPS}`, 'cyan');
+        this.callbacks.onCallout(`VOLTA ${currentLap} / ${totalLaps}`, 'cyan');
       }
     }
 
-    if (this.pS >= this.track.totalLength * TOTAL_LAPS) {
+    if (this.pS >= this.track.totalLength * totalLaps) {
       this.screen = 'gameover';
       this.audio.updateContinuous(dt, false, 0, false, false, 0);
       this.callbacks.onScreenChange('gameover');
@@ -3303,7 +4002,22 @@ export class MotoFugaGame {
       return;
     }
 
-    // 12. Continuous Engine, Drift, and Siren Audio
+    // 12. Continuous Engine, Drift, Siren & Helicopter Rotor Audio (with smooth tunnel muffling)
+    const targetTunnelMix = tunnelInfo.inTunnel ? 1 : 0;
+    this.tunnelAudioMix += (targetTunnelMix - this.tunnelAudioMix) * Math.min(1, dt * 5.0);
+
+    let targetHeliAudio = 0.85;
+    if (this.heliTunnelState === 'in_tunnel') {
+      targetHeliAudio = 0.08;
+    } else if (this.heliTunnelState === 'approaching') {
+      const tApp = 1 - Math.max(0, Math.min(1, tunnelInfo.distToEntrance / 50));
+      targetHeliAudio = 0.85 - tApp * 0.6;
+    } else if (this.heliTunnelState === 'exiting') {
+      const tEx = Math.min(1, (0.65 - this.heliExitTimer) / 0.5);
+      targetHeliAudio = 0.15 + tEx * 0.7;
+    }
+    this.heliAudioLevel += (targetHeliAudio - this.heliAudioLevel) * Math.min(1, dt * 4.5);
+
     const policeProx = Math.max(0, Math.min(1, 1 - nearestPoliceDist / 110));
     this.audio.updateContinuous(
       dt,
@@ -3311,7 +4025,9 @@ export class MotoFugaGame {
       Math.min(1, this.pSpeed / 76),
       this.pDrifting,
       this.pTurboActive,
-      policeProx
+      policeProx,
+      this.tunnelAudioMix,
+      this.heliAudioLevel
     );
 
     // 13. Sync 3D transforms & sparks
@@ -3319,8 +4035,9 @@ export class MotoFugaGame {
   }
 
   private triggerDirectCrash(label = 'COLISÃO! REINICIANDO NA PISTA'): void {
-    // Respawn player in center of the wider right-hand carriageway at the exact collision point s
-    this.pLateral = CARRIAGEWAY_CENTER;
+    // Respawn player in center of the right-hand carriageway at the exact collision point s
+    this.pLateral = this.track.getCarriagewayCenterAt(this.pS);
+    this.pLateralNorm = this.track.lateralToNormalized(this.pS, this.pLateral);
     this.pLatVel = 0;
     this.pHeight = 0;
     this.pVy = 0;
@@ -3341,12 +4058,19 @@ export class MotoFugaGame {
   private dropHelicopterFlare(playerWrappedS: number): void {
     const slot = this.flares.find((f) => !f.active);
     if (!slot) return;
+    const dropS = this.track.wrapS(playerWrappedS + 68 + Math.random() * 22);
+    const dropSeg = this.track.getSegmentAt(dropS);
+    if (!dropSeg.allowHelicopter || dropSeg.hasTunnel || dropSeg.edgeType === 'tunnel_wall') {
+      return;
+    }
     slot.active = true;
-    slot.s = this.track.wrapS(playerWrappedS + 68 + Math.random() * 22);
+    slot.s = dropS;
     // Drop on the player's current carriageway (never inside the central median)
+    const flRoadHalfW = this.track.getRoadHalfWidthAt(slot.s);
+    const flMedianHalfW = this.track.getMedianHalfWidthAt(slot.s);
     const onRightSide = this.pLateral >= 0;
-    const minL = onRightSide ? MEDIAN_HALF_WIDTH + 1.6 : -ROAD_HALF_WIDTH + 2.2;
-    const maxL = onRightSide ? ROAD_HALF_WIDTH - 2.2 : -(MEDIAN_HALF_WIDTH + 1.6);
+    const minL = onRightSide ? flMedianHalfW + 1.6 : -flRoadHalfW + 2.2;
+    const maxL = onRightSide ? flRoadHalfW - 2.2 : -(flMedianHalfW + 1.6);
     slot.lateral = Math.max(minL, Math.min(maxL, this.pLateral + (Math.random() - 0.5) * 4.2));
     slot.y = 14;
     slot.vy = -4;
@@ -3397,7 +4121,7 @@ export class MotoFugaGame {
     this.playerRoot.quaternion.setFromRotationMatrix(this.tmpBasis);
 
     // Grounded soft circular blob shadow directly beneath player bike (scales subtly when airborne)
-    const pGroundY = Math.abs(this.pLateral) > ROAD_HALF_WIDTH ? 0.11 : 0;
+    const pGroundY = Math.abs(this.pLateral) > ps.roadHalfWidth ? 0.11 : 0;
     const pAirOffset = Math.max(0, this.pHeight - pGroundY);
     const pShadowScale = 1 / (1 + pAirOffset * 0.25);
     this.playerBlobShadow.position
@@ -3406,6 +4130,53 @@ export class MotoFugaGame {
       .addScaledVector(ps.up, pGroundY + 0.035);
     this.playerBlobShadow.quaternion.copy(this.playerRoot.quaternion);
     this.playerBlobShadow.scale.set(1.65 * pShadowScale, 1, 2.85 * pShadowScale);
+
+    // Smooth visual tunnel darkness mix (works in both live racing and deterministic sim() steps)
+    const targetTunnelVis = ps.hasTunnel ? 1 : 0;
+    if (dt <= 0) {
+      this.playerTunnelVisualMix = targetTunnelVis;
+    } else {
+      this.playerTunnelVisualMix += (targetTunnelVis - this.playerTunnelVisualMix) * Math.min(1, dt * 6.5);
+    }
+    const envDark = Math.max(this.timeOfDayNightFactor, this.playerTunnelVisualMix);
+
+    // Dynamically scale shared vehicle emissives & additive glows (subtle in sunset, present in dusk, clearly legible in neon_night & tunnels)
+    this.sharedHeadlightMat.emissiveIntensity = 1.25 + envDark * 1.15;
+    this.sharedTaillightMat.emissiveIntensity = 1.3 + envDark * 1.15;
+    this.sharedTaillightAmberMat.emissiveIntensity = 1.0 + envDark * 0.65;
+    this.trafficHeadlightSpriteMat.opacity = 0.20 + envDark * 0.66;
+    this.trafficHeadlightBeamMat.opacity = 0.12 + envDark * 0.54;
+    this.trafficTaillightSpriteMat.opacity = 0.16 + envDark * 0.52;
+    this.trafficTaillightPoolMat.opacity = 0.10 + envDark * 0.34;
+    this.rivalHeadlightBeamMat.opacity = 0.10 + envDark * 0.48;
+    this.rivalTaillightPoolMat.opacity = 0.14 + envDark * 0.38;
+    this.rivalTaillightSpriteMat.opacity = 0.22 + envDark * 0.52;
+
+    // Dual-layer additive ground headlight cone (outer wide/long soft beam + tighter brighter core right ahead of wheel) & red taillight glow
+    const airFade = 1 / (1 + Math.max(0, this.pHeight) * 0.45);
+    this.playerHeadlightPool.position
+      .copy(ps.pos)
+      .addScaledVector(ps.right, this.pLateral)
+      .addScaledVector(ps.tangent, 10.6)
+      .addScaledVector(ps.up, pGroundY + 0.042);
+    this.playerHeadlightPool.quaternion.copy(this.playerRoot.quaternion);
+    this.playerHeadlightMat.opacity = (0.14 + envDark * 0.64) * airFade;
+
+    this.playerHeadlightCorePool.position
+      .copy(ps.pos)
+      .addScaledVector(ps.right, this.pLateral)
+      .addScaledVector(ps.tangent, 5.0)
+      .addScaledVector(ps.up, pGroundY + 0.048);
+    this.playerHeadlightCorePool.quaternion.copy(this.playerRoot.quaternion);
+    this.playerHeadlightCoreMat.opacity = (0.12 + envDark * 0.56) * airFade;
+
+    this.playerTaillightPool.position
+      .copy(ps.pos)
+      .addScaledVector(ps.right, this.pLateral)
+      .addScaledVector(ps.tangent, -1.55)
+      .addScaledVector(ps.up, pGroundY + 0.042);
+    this.playerTaillightPool.quaternion.copy(this.playerRoot.quaternion);
+    this.playerTaillightMat.opacity = (0.18 + envDark * 0.28) * airFade;
 
     if (this.playerBikeModel) {
       this.playerBikeModel.rotation.set(
@@ -3438,7 +4209,7 @@ export class MotoFugaGame {
       }
     }
 
-    // Rivals + grounded blob shadows, floating neon markers, jump arcs, 2-level boost flames/trails & optional debug labels
+    // Rivals + grounded blob shadows, road-aligned headlight/taillight/underglow, floating neon markers, curve-aligned nitro trails & optional debug labels
     for (let i = 0; i < this.rivals.length; i++) {
       const r = this.rivals[i];
       const rs = this.track.sample(r.s, this.tmpSample);
@@ -3459,6 +4230,36 @@ export class MotoFugaGame {
       r.blobShadow.quaternion.copy(r.mesh.quaternion);
       r.blobShadow.scale.set(1.65 * rShadowScale, 1, 2.85 * rShadowScale);
 
+      // Grounded underglow & red taillight pool aligned flat to road tangent (never tilts with bike lean)
+      r.underglow.position
+        .copy(rs.pos)
+        .addScaledVector(rs.right, r.lateral)
+        .addScaledVector(rs.up, 0.044);
+      r.underglow.quaternion.copy(r.blobShadow.quaternion);
+      r.underglow.scale.set(0.95 * rShadowScale, 1, 1.6 * rShadowScale);
+
+      r.taillightPool.position
+        .copy(rs.pos)
+        .addScaledVector(rs.right, r.lateral)
+        .addScaledVector(rs.tangent, -1.55)
+        .addScaledVector(rs.up, 0.042);
+      r.taillightPool.quaternion.copy(r.blobShadow.quaternion);
+      r.taillightPool.scale.set(2.2 * rShadowScale, 1, 3.0 * rShadowScale);
+
+      // Soft front headlight beam grounded on asphalt and aligned to the rival's forward curve axis
+      const rsAhead = this.track.sample(r.s + 6.0, this.tmpSample2);
+      this.tmpVec.copy(rs.pos).addScaledVector(rs.right, r.lateral);
+      this.tmpVec2.copy(rsAhead.pos).addScaledVector(rsAhead.right, r.lateral);
+      this.tmpVec3.subVectors(this.tmpVec2, this.tmpVec).normalize(); // forward chord along curve
+      this.tmpNegRight.crossVectors(rs.up, this.tmpVec3).normalize();
+      this.tmpBasis.makeBasis(this.tmpNegRight, rs.up, this.tmpVec3);
+      r.headlightBeam.position
+        .copy(this.tmpVec)
+        .addScaledVector(this.tmpVec3, 5.5)
+        .addScaledVector(rs.up, 0.042);
+      r.headlightBeam.quaternion.setFromRotationMatrix(this.tmpBasis);
+      r.headlightBeam.scale.set(4.2 * rShadowScale, 1, 10.6 * rShadowScale);
+
       r.mesh.rotateX(-r.airPitch);
       r.mesh.rotateZ(-r.lean);
       const rSpin = r.speed * dt * 2.8;
@@ -3469,12 +4270,30 @@ export class MotoFugaGame {
       r.marker.position.y = 2.35 + Math.sin(this.elapsedTime * 4.5 + i) * 0.14;
       r.marker.rotation.y = this.elapsedTime * 2.8 + i;
 
-      // Two-level rival turbo exhaust flames + luminous trail behind bike (red/yellow for N1, electric blue for N2)
+      // Two-level rival turbo exhaust flames + curve-aligned luminous trail behind bike (red/yellow for N1, electric blue for N2)
       const isBlueNitro = r.turboActive && r.nitroMode === 'blue';
       const isRedNitro = r.turboActive && r.nitroMode === 'red';
       const showBoostVfx = isBlueNitro || isRedNitro || r.boostVisualTimer > 0;
       r.flameLeft.visible = showBoostVfx;
       r.flameRight.visible = showBoostVfx;
+
+      if (isBlueNitro || isRedNitro) {
+        // Align nitro trail ribbon along the curve behind the bike so it never points sideways in turns
+        const rsBehind = this.track.sample(r.s - 3.2, this.tmpSample2);
+        this.tmpVec
+          .copy(r.mesh.position)
+          .addScaledVector(rs.tangent, -1.12)
+          .addScaledVector(rs.up, 0.56);
+        this.tmpVec2
+          .copy(rsBehind.pos)
+          .addScaledVector(rsBehind.right, r.lateral)
+          .addScaledVector(rsBehind.up, r.height + 0.52);
+        this.tmpVec3.subVectors(this.tmpVec, this.tmpVec2).normalize();
+        this.tmpNegRight.crossVectors(rs.up, this.tmpVec3).normalize();
+        this.tmpBasis.makeBasis(this.tmpNegRight, rs.up, this.tmpVec3);
+        r.nitroTrailMesh.position.copy(this.tmpVec);
+        r.nitroTrailMesh.quaternion.setFromRotationMatrix(this.tmpBasis);
+      }
 
       if (isBlueNitro) {
         r.flameOuterMat.color.setHex(0x0077ff);
@@ -3485,12 +4304,12 @@ export class MotoFugaGame {
         r.flameRight.scale.set(wScale, wScale, zPulse);
         r.nitroTrailMesh.visible = true;
         r.nitroTrailMat.color.setHex(0x18d4ff);
-        r.nitroTrailMat.opacity = 0.88;
-        r.nitroTrailMesh.scale.set(1.45, 1.25, 1.9 + Math.random() * 0.35);
+        r.nitroTrailMat.opacity = 0.82;
+        r.nitroTrailMesh.scale.set(1.35, 1.2, 1.45 + Math.random() * 0.3);
         r.trailMat.color.setHex(0x48e8ff);
-        r.trailMat.opacity = 1.0;
+        r.trailMat.opacity = 0.85;
         r.underglowMat.color.setHex(0x00ccff);
-        r.underglowMat.opacity = r.airborne ? 0.35 : 0.92;
+        r.underglowMat.opacity = r.airborne ? 0.18 : 0.48;
         if (dt > 0 && Math.random() < 0.45) {
           this.emitEnergyParticles(r.mesh.position, 1, 'blue', 2.4);
         }
@@ -3503,12 +4322,12 @@ export class MotoFugaGame {
         r.flameRight.scale.set(wScale, wScale, zPulse);
         r.nitroTrailMesh.visible = true;
         r.nitroTrailMat.color.setHex(0xff6a1a);
-        r.nitroTrailMat.opacity = 0.72;
-        r.nitroTrailMesh.scale.set(1.05, 1.0, 1.25 + Math.random() * 0.25);
+        r.nitroTrailMat.opacity = 0.68;
+        r.nitroTrailMesh.scale.set(1.0, 1.0, 1.1 + Math.random() * 0.22);
         r.trailMat.color.setHex(0xff8822);
-        r.trailMat.opacity = 0.96;
+        r.trailMat.opacity = 0.78;
         r.underglowMat.color.setHex(r.character.colors.accentHex);
-        r.underglowMat.opacity = r.airborne ? 0.25 : 0.82;
+        r.underglowMat.opacity = r.airborne ? 0.14 : 0.42;
         if (dt > 0 && Math.random() < 0.24) {
           this.emitEnergyParticles(r.mesh.position, 1, 'red', 2.0);
         }
@@ -3521,15 +4340,15 @@ export class MotoFugaGame {
         r.flameRight.scale.set(wScale, wScale, zPulse);
         r.nitroTrailMesh.visible = false;
         r.trailMat.color.setHex(r.character.colors.accentHex);
-        r.trailMat.opacity = 0.88;
+        r.trailMat.opacity = 0.68;
         r.underglowMat.color.setHex(r.character.colors.accentHex);
-        r.underglowMat.opacity = r.airborne ? 0.25 : 0.74;
+        r.underglowMat.opacity = r.airborne ? 0.14 : 0.36;
       } else {
         r.nitroTrailMesh.visible = false;
         r.trailMat.color.setHex(r.character.colors.accentHex);
-        r.trailMat.opacity = 0.65;
+        r.trailMat.opacity = 0.52;
         r.underglowMat.color.setHex(r.character.colors.accentHex);
-        r.underglowMat.opacity = r.airborne ? 0.2 : 0.52;
+        r.underglowMat.opacity = r.airborne ? 0.12 : 0.26;
       }
 
       // Temporary diagnostic label above each visible rival (controlled by SHOW_RIVAL_NITRO_DEBUG)
@@ -3562,11 +4381,19 @@ export class MotoFugaGame {
     // Police Interceptors (active rear-pursuit cruisers always facing forward along the track!)
     const flash = Math.floor(this.elapsedTime * 11) % 2 === 0;
     const strobe = Math.floor(this.elapsedTime * 22) % 3 === 0;
-    if (this.policeRedMat) this.policeRedMat.emissiveIntensity = flash ? 14.0 : 0.4;
-    if (this.policeBlueMat) this.policeBlueMat.emissiveIntensity = flash ? 0.4 : 14.0;
-    if (this.policeWhiteMat) this.policeWhiteMat.emissiveIntensity = strobe ? 11.0 : 0.6;
-    if (this.policeBeaconMat) this.policeBeaconMat.color.setHex(flash ? 0xff1e3c : 0x1e88ff);
+    if (this.policeRedMat) this.policeRedMat.emissiveIntensity = flash ? 2.6 : 0.3;
+    if (this.policeBlueMat) this.policeBlueMat.emissiveIntensity = flash ? 0.3 : 2.6;
+    if (this.policeWhiteMat) this.policeWhiteMat.emissiveIntensity = strobe ? 2.0 : 0.4;
+    if (this.policeGroundRedMat) this.policeGroundRedMat.opacity = 0.24 + envDark * 0.24;
+    if (this.policeGroundBlueMat) this.policeGroundBlueMat.opacity = 0.24 + envDark * 0.24;
+    if (this.policeRedHaloMat) this.policeRedHaloMat.opacity = 0.56 + envDark * 0.28;
+    if (this.policeBlueHaloMat) this.policeBlueHaloMat.opacity = 0.56 + envDark * 0.28;
+    if (this.policeBeaconMat) {
+      this.policeBeaconMat.color.setHex(flash ? 0xff1e3c : 0x1e88ff);
+      this.policeBeaconMat.opacity = 0.40 + envDark * 0.24;
+    }
 
+    const beaconPulse = 1.0 + Math.sin(this.elapsedTime * 16.0) * 0.12;
     for (const p of this.police) {
       if (!p.active) continue;
       const pcs = this.track.sample(p.s, this.tmpSample);
@@ -3582,27 +4409,91 @@ export class MotoFugaGame {
       p.blueGlow.visible = !flash;
       p.redHalo.visible = flash;
       p.blueHalo.visible = !flash;
-      p.beacon.position.y = 2.75 + Math.sin(this.elapsedTime * 6.0) * 0.12;
-      p.beacon.rotation.y = this.elapsedTime * 4.0;
+      p.beacon.scale.set(2.35 * beaconPulse, 1.35 * beaconPulse, 1);
     }
 
-    // Helicopter hovering ahead of the player
+    // Helicopter hovering ahead of the player with tunnel approach / hidden / exit dive-in state machine
     if (this.heliGroup) {
-      const hs = this.track.sample(this.pS + 34, this.tmpSample);
-      const sway = Math.sin(this.elapsedTime * 1.1) * 7.5;
-      this.heliGroup.position
-        .copy(hs.pos)
-        .addScaledVector(hs.right, sway)
-        .addScaledVector(hs.up, 17.5 + Math.sin(this.elapsedTime * 2.1) * 1.2);
-      this.tmpNegRight.copy(hs.right).negate();
-      this.tmpBasis.makeBasis(this.tmpNegRight, hs.up, hs.tangent);
-      this.heliGroup.quaternion.setFromRotationMatrix(this.tmpBasis);
-      this.heliGroup.rotateX(0.14); // Slight forward pitch
+      const tq = this.track.queryTunnelAt(this.pS, 50);
+      const baseAlt = 17.5;
+      const highAlt = 31.0;
+      const baseSpotOpacity = 0.36 + this.timeOfDayNightFactor * 0.16;
 
-      if (this.heliMainRotor) this.heliMainRotor.rotation.y += dt * 26;
-      if (this.heliTailRotor) this.heliTailRotor.rotation.x += dt * 32;
-      if (this.heliSpotCone) {
-        this.heliSpotCone.rotation.z = Math.sin(this.elapsedTime * 1.6) * 0.25;
+      if (tq.inTunnel || !tq.allowHelicopter) {
+        this.heliTunnelState = 'in_tunnel';
+        this.heliExitTimer = 0;
+        this.heliGroup.visible = false;
+        if (this.heliSpotCone) this.heliSpotCone.visible = false;
+        if (this.heliSpotMat) this.heliSpotMat.opacity = 0;
+
+        // Pre-position helicopter above the tunnel exit while hidden so it dives smoothly on exit
+        const exitSample = this.track.sample(tq.exitS + 26, this.tmpSample);
+        this.heliGroup.position
+          .copy(exitSample.pos)
+          .addScaledVector(exitSample.up, highAlt);
+        this.tmpNegRight.copy(exitSample.right).negate();
+        this.tmpBasis.makeBasis(this.tmpNegRight, exitSample.up, exitSample.tangent);
+        this.heliGroup.quaternion.setFromRotationMatrix(this.tmpBasis);
+      } else {
+        if (this.heliTunnelState === 'in_tunnel') {
+          // Just exited the covered tunnel stretch: start smooth dive-in & spotlight fade-in (~0.5s)
+          this.heliTunnelState = 'exiting';
+          this.heliExitTimer = 0.65;
+        } else if (this.heliTunnelState === 'exiting') {
+          this.heliExitTimer = Math.max(0, this.heliExitTimer - dt);
+          if (this.heliExitTimer <= 0) {
+            this.heliTunnelState = 'pursuing';
+          }
+        } else if (tq.distToEntrance <= 50 && tq.distToEntrance > 0) {
+          this.heliTunnelState = 'approaching';
+        } else {
+          this.heliTunnelState = 'pursuing';
+        }
+
+        this.heliGroup.visible = true;
+        if (this.heliSpotCone) this.heliSpotCone.visible = true;
+
+        let targetS = this.pS + 34;
+        let alt = baseAlt + Math.sin(this.elapsedTime * 2.1) * 1.2;
+        let pitchX = 0.14;
+        let spotOpacity = baseSpotOpacity;
+
+        if (this.heliTunnelState === 'approaching') {
+          const appT = 1 - Math.max(0, Math.min(1, tq.distToEntrance / 50));
+          const smoothApp = appT * appT * (3 - 2 * appT);
+          // Climb above the tunnel entrance and fade spotlight out before bike enters
+          alt = baseAlt + smoothApp * (highAlt - baseAlt);
+          pitchX = 0.14 - smoothApp * 0.24;
+          spotOpacity = baseSpotOpacity * (1 - smoothApp);
+          targetS = this.pS + Math.min(34, Math.max(10, tq.distToEntrance - 2));
+        } else if (this.heliTunnelState === 'exiting') {
+          const diveRaw = 1 - this.heliExitTimer / 0.65;
+          const diveT = diveRaw * diveRaw * (3 - 2 * diveRaw);
+          alt = highAlt + (baseAlt - highAlt) * diveT + Math.sin(this.elapsedTime * 2.1) * 0.6 * diveT;
+          pitchX = 0.14 + (1 - diveT) * 0.22;
+          const spotFade = Math.min(1, (0.65 - this.heliExitTimer) / 0.5);
+          spotOpacity = baseSpotOpacity * spotFade;
+        }
+
+        const hs = this.track.sample(targetS, this.tmpSample);
+        const sway = Math.sin(this.elapsedTime * 1.1) * (hs.roadHalfWidth * (7.5 / 17.2));
+        this.heliGroup.position
+          .copy(hs.pos)
+          .addScaledVector(hs.right, sway)
+          .addScaledVector(hs.up, alt);
+        this.tmpNegRight.copy(hs.right).negate();
+        this.tmpBasis.makeBasis(this.tmpNegRight, hs.up, hs.tangent);
+        this.heliGroup.quaternion.setFromRotationMatrix(this.tmpBasis);
+        this.heliGroup.rotateX(pitchX);
+
+        if (this.heliSpotMat) {
+          this.heliSpotMat.opacity = spotOpacity;
+        }
+        if (this.heliMainRotor) this.heliMainRotor.rotation.y += dt * 26;
+        if (this.heliTailRotor) this.heliTailRotor.rotation.x += dt * 32;
+        if (this.heliSpotCone) {
+          this.heliSpotCone.rotation.z = Math.sin(this.elapsedTime * 1.6) * 0.25;
+        }
       }
     }
 
@@ -3747,16 +4638,74 @@ export class MotoFugaGame {
     const backDist = cam.back + speedRatio * 1.1 + nitroBack;
     const heightOff = cam.height + (this.pAirborne ? 0.55 : 0);
 
+    // Sample spline behind & ahead so camera smoothly follows viaduct elevation & tight urban curvature
+    const backSample = this.track.sample(this.pS - backDist, this.tmpSample3);
+    const lookSample = this.track.sample(this.pS + cam.lookAhead, this.tmpSample4);
+
     this.tmpCamPos
       .copy(this.playerRoot.position)
       .addScaledVector(ps.tangent, -backDist)
       .addScaledVector(ps.up, heightOff)
       .addScaledVector(ps.right, -this.pLean * 0.85);
 
+    // 1. Elevation floor protection: never sink into asphalt on viaduct crests or steep transitions
+    const minGroundClearance = this.cameraMode === 'baixa' ? 1.15 : 1.75;
+    const roadFloorY = Math.max(backSample.pos.y, ps.pos.y * 0.35 + backSample.pos.y * 0.65);
+    if (this.tmpCamPos.y < roadFloorY + minGroundClearance) {
+      this.tmpCamPos.y = roadFloorY + minGroundClearance;
+    }
+
+    // 2. Curvature & corridor protection: prevent clipping roadside buildings on tight curves or tunnel walls
+    const inConfinedCorridor =
+      ps.hasTunnel ||
+      backSample.hasTunnel ||
+      ps.edgeType === 'curb_buildings' ||
+      backSample.edgeType === 'curb_buildings' ||
+      ps.edgeType === 'urban' ||
+      backSample.edgeType === 'urban' ||
+      ps.edgeType === 'tunnel_wall' ||
+      backSample.edgeType === 'tunnel_wall';
+    if (inConfinedCorridor || Math.abs(ps.curvature) > 0.0032) {
+      const relX = this.tmpCamPos.x - backSample.pos.x;
+      const relY = this.tmpCamPos.y - backSample.pos.y;
+      const relZ = this.tmpCamPos.z - backSample.pos.z;
+      const camLat = relX * backSample.right.x + relY * backSample.right.y + relZ * backSample.right.z;
+      const maxCorridorLat = Math.max(
+        2.5,
+        backSample.roadHalfWidth + backSample.sidewalkWidth - (ps.hasTunnel || backSample.hasTunnel ? 1.45 : 1.1)
+      );
+      if (Math.abs(camLat) > maxCorridorLat) {
+        const clampedLat = Math.sign(camLat) * maxCorridorLat;
+        const deltaLat = clampedLat - camLat;
+        this.tmpCamPos.addScaledVector(backSample.right, deltaLat);
+      }
+    }
+
+    // 3. Tunnel ceiling clamp: prevent camera from penetrating the tunnel roof
+    const inAnyTunnel = ps.hasTunnel || backSample.hasTunnel;
+    if (inAnyTunnel) {
+      const maxCamY = Math.min(ps.pos.y, backSample.pos.y) + TrackSystem.TUNNEL_CEILING_HEIGHT - 1.85;
+      if (this.tmpCamPos.y > maxCamY) {
+        this.tmpCamPos.y = maxCamY;
+      }
+    }
+
     this.tmpCamLook
       .copy(this.playerRoot.position)
       .addScaledVector(ps.tangent, cam.lookAhead)
       .addScaledVector(ps.up, cam.lookUp);
+
+    // Gently blend look target height with upcoming road slope so viaduct climbs/descents frame cleanly
+    if (Math.abs(ps.slopeAngle) > 0.025 || Math.abs(lookSample.slopeAngle) > 0.025) {
+      const targetLookY = lookSample.pos.y + cam.lookUp + this.pHeight * 0.3;
+      this.tmpCamLook.y = this.tmpCamLook.y * 0.65 + targetLookY * 0.35;
+    }
+    if (inAnyTunnel) {
+      const maxLookY = lookSample.pos.y + TrackSystem.TUNNEL_CEILING_HEIGHT - 2.0;
+      if (this.tmpCamLook.y > maxLookY) {
+        this.tmpCamLook.y = maxLookY;
+      }
+    }
 
     const smooth = Math.min(1, dt * 11);
     this.currentCamPos.lerp(this.tmpCamPos, smooth);
@@ -3791,9 +4740,10 @@ export class MotoFugaGame {
   }
 
   public getSnapshot(): GameSnapshot {
-    const totalDist = this.track.totalLength * TOTAL_LAPS;
+    const totalLaps = this.track.laps;
+    const totalDist = this.track.totalLength * totalLaps;
     const progressPct = Math.max(0, Math.min(100, Math.round((this.pS / totalDist) * 100)));
-    const lap = Math.min(TOTAL_LAPS, Math.floor(this.pS / this.track.totalLength) + 1);
+    const lap = Math.min(totalLaps, Math.floor(this.pS / this.track.totalLength) + 1);
 
     let activePoliceCount = 0;
     let policeActive = false;
@@ -3812,7 +4762,7 @@ export class MotoFugaGame {
       position: this.pPos,
       totalRacers: 1 + this.rivals.length,
       lap,
-      totalLaps: TOTAL_LAPS,
+      totalLaps,
       progressPct,
       speedKmh: Math.round(this.pSpeed * 3.6),
       turbo: Math.round(this.pTurbo),
@@ -3823,6 +4773,12 @@ export class MotoFugaGame {
       activePoliceCount,
       airborne: this.pAirborne,
       policeActive,
+      inTunnel: this.playerInTunnel,
+      offRadar: this.playerInTunnel && this.pWanted > 0.5,
+      trackId: this.track.config.id,
+      trackName: this.track.config.name,
+      timeOfDayPhase: this.timeOfDayPhase,
+      timeOfDayBlend: Math.round(this.timeOfDayBlend * 1000) / 1000,
       musicGenre: this.audio.getGenre(),
       cameraMode: this.cameraMode,
       mobileControlMode: this.input.getMobileControlMode(),
@@ -3865,6 +4821,7 @@ export class MotoFugaGame {
     cancelAnimationFrame(this.rafId);
     window.removeEventListener('resize', this.onResizeBound);
     this.canvas.removeEventListener('webglcontextlost', this.onContextLostBound);
+    this.clearTrackEntities();
     this.input.dispose();
     this.audio.dispose();
     this.renderer.dispose();
