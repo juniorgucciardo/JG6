@@ -1,6 +1,7 @@
 import { MotoFugaGame } from './game';
 import { GENRE_LABELS } from './audio';
-import { TRACKS } from './tracks';
+import { getNextTrack, getOrderedTracks } from './tracks';
+import { getTrackRecord, saveRaceRecord } from './records';
 import {
   BIKES,
   CAMERA_LABELS,
@@ -15,15 +16,44 @@ import {
 } from './types';
 
 function formatTime(sec: number): string {
-  const m = Math.floor(sec / 60);
-  const s = Math.floor(sec % 60);
+  const safe = Math.max(0, Number.isFinite(sec) ? sec : 0);
+  const m = Math.floor(safe / 60);
+  const s = Math.floor(safe % 60);
   return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+}
+
+async function copyTextFallback(text: string): Promise<boolean> {
+  if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      // fall through to legacy execCommand fallback
+    }
+  }
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.setAttribute('readonly', '');
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    ta.style.pointerEvents = 'none';
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand('copy');
+    document.body.removeChild(ta);
+    return ok;
+  } catch {
+    return false;
+  }
 }
 
 async function bootstrap(): Promise<void> {
   if (document.fonts && document.fonts.ready) {
     await document.fonts.ready;
   }
+
+  const orderedTracks = getOrderedTracks();
 
   const canvas = document.getElementById('game-canvas') as HTMLCanvasElement;
   const hud = document.getElementById('hud')!;
@@ -36,7 +66,13 @@ async function bootstrap(): Promise<void> {
   const btnStart = document.getElementById('btn-start') as HTMLButtonElement;
   const btnResume = document.getElementById('btn-resume') as HTMLButtonElement;
   const btnPauseRestart = document.getElementById('btn-pause-restart') as HTMLButtonElement;
+  const btnFinishPrimary = document.getElementById('btn-finish-primary') as HTMLButtonElement;
+  const btnFinishPrimaryLabel = document.getElementById('btn-finish-primary-label')!;
+  const btnFinishPrimarySub = document.getElementById('btn-finish-primary-sub')!;
   const btnRestart = document.getElementById('btn-restart') as HTMLButtonElement;
+  const btnFinishMenu = document.getElementById('btn-finish-menu') as HTMLButtonElement;
+  const btnShare = document.getElementById('btn-share') as HTMLButtonElement;
+  const shareFeedback = document.getElementById('share-feedback')!;
   const btnCameraCycle = document.getElementById('btn-camera-cycle') as HTMLButtonElement;
   const btnMusicCycle = document.getElementById('btn-music-cycle') as HTMLButtonElement;
   const btnMute = document.getElementById('btn-mute') as HTMLButtonElement;
@@ -75,12 +111,19 @@ async function bootstrap(): Promise<void> {
   const statTime = document.getElementById('stat-time')!;
   const statTopSpeed = document.getElementById('stat-topspeed')!;
   const statNearMiss = document.getElementById('stat-nearmiss')!;
+  const finishRecordRow = document.getElementById('finish-record-row')!;
+  const finishRecordBadge = document.getElementById('finish-record-badge')!;
+  const finishRecordBest = document.getElementById('finish-record-best')!;
 
   const isTouch = window.matchMedia('(pointer: coarse)').matches || 'ontouchstart' in window;
-  let selectedTrackId: string = TRACKS[0].id;
+  let selectedTrackId: string = orderedTracks[0].id;
   let selectedRider: RiderId = 'lucas';
   let selectedBike: BikeId = 'scooter';
   let selectedMobileMode: MobileControlMode = 'botoes';
+  let nextTrackIdForFinish: string | null = null;
+  let lastFinishSummary: { timeStr: string; pos: number; trackName: string } | null = null;
+  let shareFeedbackTimer = 0;
+
   try {
     const saved = localStorage.getItem('motofuga_mobile_ctrl');
     if (saved === 'botoes' || saved === 'giroscopio') {
@@ -91,6 +134,16 @@ async function bootstrap(): Promise<void> {
   }
 
   let calloutTimer = 0;
+  let crashFlashTimer = 0;
+
+  const showShareFeedback = (msg: string) => {
+    shareFeedback.textContent = msg;
+    shareFeedback.classList.add('show');
+    window.clearTimeout(shareFeedbackTimer);
+    shareFeedbackTimer = window.setTimeout(() => {
+      shareFeedback.classList.remove('show');
+    }, 2200);
+  };
 
   const updateControlsHint = () => {
     if (isTouch) {
@@ -148,6 +201,8 @@ async function bootstrap(): Promise<void> {
     hudCamLabel.textContent = CAMERA_LABELS[mode];
   };
 
+  let syncTrackSelectionUI = () => {};
+
   const game = new MotoFugaGame(canvas, {
     onReady: () => {
       btnStart.disabled = false;
@@ -166,8 +221,27 @@ async function bootstrap(): Promise<void> {
       touchControls.classList.toggle('gyro-mode', isGyro);
       hud.classList.toggle('gyro-mode', isGyro);
 
+      if (screen === 'title') {
+        calloutBanner.classList.remove('show');
+        fxVignette.style.opacity = '0';
+        shareFeedback.classList.remove('show');
+        selectedTrackId = game.getSnapshot().trackId;
+        syncTrackSelectionUI();
+      } else if (screen === 'playing') {
+        calloutBanner.classList.remove('show');
+        fxVignette.style.opacity = '0';
+        shareFeedback.classList.remove('show');
+      }
+
       if (screen === 'gameover') {
         const snap = game.getSnapshot();
+        const timeStr = formatTime(snap.raceTime);
+        lastFinishSummary = {
+          timeStr,
+          pos: snap.position,
+          trackName: snap.trackName,
+        };
+
         finishHeadline.textContent = `${snap.position}º LUGAR!`;
         finishSub.textContent =
           snap.position === 1
@@ -175,13 +249,61 @@ async function bootstrap(): Promise<void> {
               ? 'Vitória absoluta! Você dominou as estradas da Zona Rural!'
               : snap.trackId === 'freeway'
               ? 'Vitória absoluta! Você dominou a Freeway do fim da madrugada ao amanhecer!'
+              : snap.trackId === 'circuito_completo'
+              ? 'Vitória absoluta! Você dominou o Circuito Completo!'
               : 'Vitória absoluta! Você dominou a fuga costeira ao entardecer!'
             : snap.position <= 3
             ? 'Pódio garantido! Use mais derrapagens e rampas para buscar o 1º lugar.'
             : 'Os rivais escaparam desta vez. Colete mais nitros e corte o trânsito!';
-        statTime.textContent = formatTime(snap.raceTime);
+        statTime.textContent = timeStr;
         statTopSpeed.textContent = `${snap.topSpeedKmh} KM/H`;
         statNearMiss.textContent = String(snap.nearMisses);
+
+        // Save local record & update compact record badge
+        const recordResult = saveRaceRecord(snap.trackId, snap.raceTime, snap.position, snap.score);
+        if (recordResult) {
+          finishRecordRow.classList.remove('hidden');
+          if (recordResult.isNewBestTime && recordResult.isNewBestPos) {
+            finishRecordBadge.textContent = '★ NOVO RECORDE';
+            finishRecordBadge.classList.remove('hidden');
+            finishRecordBest.textContent = `Melhor: ${recordResult.current.bestPos}º • ${formatTime(recordResult.current.bestTimeSec)}`;
+          } else if (recordResult.isNewBestTime) {
+            finishRecordBadge.textContent = '★ NOVO RECORDE DE TEMPO';
+            finishRecordBadge.classList.remove('hidden');
+            finishRecordBest.textContent = `Melhor posição: ${recordResult.current.bestPos}º`;
+          } else if (recordResult.isNewBestPos) {
+            finishRecordBadge.textContent = '★ NOVA MELHOR POSIÇÃO';
+            finishRecordBadge.classList.remove('hidden');
+            finishRecordBest.textContent = `Melhor tempo: ${formatTime(recordResult.current.bestTimeSec)}`;
+          } else {
+            finishRecordBadge.classList.add('hidden');
+            finishRecordBest.textContent = `Melhor na pista: ${recordResult.current.bestPos}º • ${formatTime(recordResult.current.bestTimeSec)}`;
+          }
+        } else {
+          const existing = getTrackRecord(snap.trackId);
+          if (existing) {
+            finishRecordRow.classList.remove('hidden');
+            finishRecordBadge.classList.add('hidden');
+            finishRecordBest.textContent = `Melhor na pista: ${existing.bestPos}º • ${formatTime(existing.bestTimeSec)}`;
+          } else {
+            finishRecordRow.classList.add('hidden');
+          }
+        }
+
+        // Progression primary button: Next track or Return to Menu after final track
+        const nextTrack = getNextTrack(snap.trackId);
+        if (nextTrack) {
+          nextTrackIdForFinish = nextTrack.id;
+          btnFinishPrimaryLabel.textContent = 'PRÓXIMA PISTA';
+          btnFinishPrimarySub.textContent = nextTrack.name;
+          btnFinishPrimarySub.classList.remove('hidden');
+        } else {
+          nextTrackIdForFinish = null;
+          btnFinishPrimaryLabel.textContent = 'VOLTAR AO MENU';
+          btnFinishPrimarySub.textContent = '';
+          btnFinishPrimarySub.classList.add('hidden');
+        }
+        shareFeedback.classList.remove('show');
       }
     },
     onHudUpdate: (snap: GameSnapshot) => {
@@ -224,22 +346,38 @@ async function bootstrap(): Promise<void> {
         window.game.state = snap;
       }
     },
-    onCallout: (text: string, style: 'cyan' | 'gold' | 'warn' = 'cyan') => {
+    onCallout: (text: string, style: 'cyan' | 'gold' | 'warn' | 'danger' = 'cyan') => {
       calloutBanner.textContent = text;
-      calloutBanner.classList.remove('warn', 'gold');
+      calloutBanner.classList.remove('warn', 'gold', 'danger');
       if (style === 'warn') calloutBanner.classList.add('warn');
       if (style === 'gold') calloutBanner.classList.add('gold');
+      if (style === 'danger') calloutBanner.classList.add('danger');
       calloutBanner.classList.add('show');
       window.clearTimeout(calloutTimer);
       calloutTimer = window.setTimeout(() => {
-        calloutBanner.classList.remove('show');
-      }, 1450);
+        calloutBanner.classList.remove('show', 'danger');
+      }, style === 'danger' ? 2050 : 1450);
     },
-    onCrashFlash: () => {
-      fxVignette.style.opacity = '1';
-      window.setTimeout(() => {
-        fxVignette.style.opacity = '0';
-      }, 280);
+    onCrashFlash: (severity: 'crash' | 'takedown' = 'crash') => {
+      window.clearTimeout(crashFlashTimer);
+      fxVignette.classList.remove('takedown');
+      if (severity === 'takedown') {
+        // Force reflow so rapid takedown pulse restarts cleanly
+        void fxVignette.offsetWidth;
+        fxVignette.classList.add('takedown');
+        fxVignette.style.opacity = '1';
+        crashFlashTimer = window.setTimeout(() => {
+          fxVignette.style.opacity = '0';
+          crashFlashTimer = window.setTimeout(() => {
+            fxVignette.classList.remove('takedown');
+          }, 260);
+        }, 720);
+      } else {
+        fxVignette.style.opacity = '1';
+        crashFlashTimer = window.setTimeout(() => {
+          fxVignette.style.opacity = '0';
+        }, 300);
+      }
     },
     onMusicChange: (genre: MusicGenre) => {
       updateGenreButtons(genre);
@@ -262,15 +400,19 @@ async function bootstrap(): Promise<void> {
   const btnTrackPrev = document.getElementById('btn-track-prev') as HTMLButtonElement | null;
   const btnTrackNext = document.getElementById('btn-track-next') as HTMLButtonElement | null;
 
-  const syncTrackSelectionUI = () => {
+  syncTrackSelectionUI = () => {
     const idx = Math.max(
       0,
-      TRACKS.findIndex((item) => item.id === selectedTrackId)
+      orderedTracks.findIndex((item) => item.id === selectedTrackId)
     );
-    const activeTrack = TRACKS[idx] ?? TRACKS[0];
+    const activeTrack = orderedTracks[idx] ?? orderedTracks[0];
     if (trackCounterEl) {
-      trackCounterEl.textContent = `${idx + 1} / ${TRACKS.length}`;
+      trackCounterEl.textContent = `${idx + 1} / ${orderedTracks.length}`;
     }
+    const record = getTrackRecord(activeTrack.id);
+    const recordHtml = record
+      ? `<span class="track-record-tag">★ Melhor: ${record.bestPos}º • ${formatTime(record.bestTimeSec)}</span>`
+      : '';
     trackListEl.innerHTML = '';
     const btn = document.createElement('button');
     btn.type = 'button';
@@ -281,6 +423,7 @@ async function bootstrap(): Promise<void> {
       <span class="choice-meta">
         <span class="choice-name">${activeTrack.name}</span>
         <span class="choice-sub">· ${activeTrack.summary}</span>
+        ${recordHtml}
       </span>
     `;
     btn.addEventListener('click', () => cycleTrack(1));
@@ -290,10 +433,10 @@ async function bootstrap(): Promise<void> {
   const cycleTrack = (delta: number) => {
     const curIdx = Math.max(
       0,
-      TRACKS.findIndex((item) => item.id === selectedTrackId)
+      orderedTracks.findIndex((item) => item.id === selectedTrackId)
     );
-    const nextIdx = (curIdx + delta + TRACKS.length) % TRACKS.length;
-    const nextTrack = TRACKS[nextIdx];
+    const nextIdx = (curIdx + delta + orderedTracks.length) % orderedTracks.length;
+    const nextTrack = orderedTracks[nextIdx];
     selectedTrackId = nextTrack.id;
     game.setTrack(nextTrack.id);
     syncTrackSelectionUI();
@@ -394,6 +537,14 @@ async function bootstrap(): Promise<void> {
       game.setTrack(trackId);
       renderGarageCards();
     },
+    returnToMenu: () => {
+      game.returnToMenu();
+    },
+    loadTrackAndStart: (trackId: string) => {
+      selectedTrackId = trackId;
+      game.loadTrackAndStart(trackId);
+      syncTrackSelectionUI();
+    },
   };
 
   // Wire UI Buttons
@@ -408,6 +559,55 @@ async function bootstrap(): Promise<void> {
   btnResume.addEventListener('click', () => game.resume());
   btnPauseRestart.addEventListener('click', () => game.startRace());
   btnRestart.addEventListener('click', () => game.startRace());
+
+  btnFinishPrimary.addEventListener('click', () => {
+    if (nextTrackIdForFinish) {
+      selectedTrackId = nextTrackIdForFinish;
+      game.loadTrackAndStart(nextTrackIdForFinish);
+      syncTrackSelectionUI();
+    } else {
+      game.returnToMenu();
+    }
+  });
+
+  btnFinishMenu.addEventListener('click', () => {
+    game.returnToMenu();
+  });
+
+  btnShare.addEventListener('click', async () => {
+    const snap = game.getSnapshot();
+    const summary = lastFinishSummary ?? {
+      timeStr: formatTime(snap.raceTime),
+      pos: snap.position,
+      trackName: snap.trackName,
+    };
+    const shareUrl = /^https?:\/\//i.test(window.location.href) ? window.location.href : '';
+    const shareTextWithUrl = shareUrl
+      ? `Fiz ${summary.timeStr} e cheguei em ${summary.pos}º na ${summary.trackName}! Tenta bater: ${shareUrl}`
+      : `Fiz ${summary.timeStr} e cheguei em ${summary.pos}º na ${summary.trackName}! Tenta bater!`;
+
+    if (typeof navigator.share === 'function') {
+      try {
+        await navigator.share({
+          title: 'Asfalto Quente: Moto Fuga',
+          text: shareUrl
+            ? `Fiz ${summary.timeStr} e cheguei em ${summary.pos}º na ${summary.trackName}! Tenta bater:`
+            : shareTextWithUrl,
+          ...(shareUrl ? { url: shareUrl } : {}),
+        });
+        return;
+      } catch (err) {
+        if (err && typeof err === 'object' && 'name' in err && (err as { name: string }).name === 'AbortError') {
+          return;
+        }
+        // Fallback to clipboard if native share is unavailable/blocked
+      }
+    }
+
+    const copied = await copyTextFallback(shareTextWithUrl);
+    showShareFeedback(copied ? 'Resultado copiado!' : 'Não foi possível copiar o resultado.');
+  });
+
   btnPause.addEventListener('click', () => {
     if (game.getSnapshot().screen === 'playing') game.pause();
     else if (game.getSnapshot().screen === 'paused') game.resume();
@@ -454,3 +654,4 @@ async function bootstrap(): Promise<void> {
 bootstrap().catch((err) => {
   console.error('Erro ao iniciar Asfalto Quente: Moto Fuga:', err);
 });
+

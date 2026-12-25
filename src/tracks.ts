@@ -1498,8 +1498,37 @@ export const TRACKS: TrackConfig[] = [
   },
 ];
 
+export const TRACK_ORDER: readonly string[] = [
+  'orla_costeira',
+  'zona_rural',
+  'freeway',
+  'circuito_completo',
+];
+
 export function getTrackById(id?: string): TrackConfig {
   if (!id) return TRACKS[0];
   if (id === 'orla_classica') return TRACKS[0];
   return TRACKS.find((t) => t.id === id) ?? TRACKS[0];
 }
+
+export function getOrderedTracks(): TrackConfig[] {
+  const ordered: TrackConfig[] = [];
+  for (const id of TRACK_ORDER) {
+    const found = TRACKS.find((t) => t.id === id);
+    if (found) ordered.push(found);
+  }
+  for (const track of TRACKS) {
+    if (!ordered.some((t) => t.id === track.id)) {
+      ordered.push(track);
+    }
+  }
+  return ordered;
+}
+
+export function getNextTrack(currentTrackId: string): TrackConfig | null {
+  const idx = TRACK_ORDER.indexOf(currentTrackId);
+  if (idx < 0 || idx >= TRACK_ORDER.length - 1) return null;
+  const nextId = TRACK_ORDER[idx + 1];
+  return TRACKS.find((t) => t.id === nextId) ?? null;
+}
+

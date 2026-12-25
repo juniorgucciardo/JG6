@@ -82,10 +82,27 @@
       position: fixed;
       inset: 0;
       pointer-events: none;
-      z-index: 5;
+      z-index: 9;
       opacity: 0;
-      transition: opacity 0.12s ease-out;
+      transition: opacity 0.14s ease-out;
       background: radial-gradient(circle at center, transparent 48%, rgba(255, 36, 84, 0.72) 100%);
+    }
+    #fx-vignette.takedown {
+      z-index: 12;
+      transition: opacity 0.24s ease-out;
+      background: radial-gradient(
+        circle at center,
+        rgba(230, 12, 34, 0.34) 0%,
+        rgba(215, 0, 26, 0.62) 56%,
+        rgba(155, 0, 18, 0.94) 100%
+      );
+      box-shadow: inset 0 0 84px rgba(255, 18, 42, 0.96);
+      animation: takedownFlashPulse 0.34s steps(2, end) 2;
+    }
+    @keyframes takedownFlashPulse {
+      0% { filter: brightness(1.35) contrast(1.18); }
+      50% { filter: brightness(0.92) contrast(1.06); }
+      100% { filter: brightness(1.18) contrast(1.12); }
     }
 
     /* ================= HUD ================= */
@@ -444,6 +461,15 @@
       border-color: var(--sunset-gold);
       box-shadow: 0 0 24px rgba(255, 190, 85, 0.5);
       color: #fff2cc;
+    }
+    #callout-banner.danger {
+      background: rgba(120, 6, 18, 0.94);
+      border: 2px solid #ff263d;
+      box-shadow: 0 0 32px rgba(255, 24, 48, 0.85), inset 0 0 14px rgba(255, 90, 100, 0.45);
+      color: #ffffff;
+      font-weight: 800;
+      letter-spacing: 0.1em;
+      transform: translateX(-50%) scale(1.1);
     }
 
     /* Air pitch hint when jumping */
@@ -1085,11 +1111,27 @@
       color: var(--sunset-gold);
     }
 
+    .track-record-tag {
+      margin-top: 2px;
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: 0.05em;
+      color: var(--sunset-gold);
+      text-shadow: 0 0 10px rgba(255, 190, 85, 0.35);
+      line-height: 1.15;
+    }
+
+    .finish-card {
+      max-width: 480px;
+    }
+    .finish-headline {
+      font-size: clamp(32px, 6.2vw, 42px);
+    }
     .finish-stats {
       display: grid;
       grid-template-columns: repeat(3, 1fr);
       gap: 10px;
-      margin: 16px 0 20px;
+      margin: 14px 0 10px;
     }
     .stat-box {
       background: rgba(255, 255, 255, 0.07);
@@ -1108,6 +1150,141 @@
       font-size: 20px;
       font-weight: 700;
       color: var(--neon-cyan);
+    }
+
+    .finish-record-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      margin: 0 0 14px;
+      min-height: 24px;
+    }
+    .finish-record-row.hidden {
+      display: none;
+    }
+    .record-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 3px 10px;
+      border-radius: 99px;
+      background: linear-gradient(135deg, rgba(255, 190, 85, 0.28), rgba(255, 46, 147, 0.28));
+      border: 1px solid var(--sunset-gold);
+      color: #fff3c4;
+      font-size: 12px;
+      font-weight: 700;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      box-shadow: 0 0 14px rgba(255, 190, 85, 0.35);
+    }
+    .record-badge.hidden {
+      display: none;
+    }
+    .record-best-text {
+      font-size: 12px;
+      font-weight: 700;
+      letter-spacing: 0.04em;
+      color: rgba(255, 240, 220, 0.8);
+    }
+
+    .finish-actions {
+      display: flex;
+      flex-direction: column;
+      align-items: stretch;
+      gap: 9px;
+      width: 100%;
+      max-width: 340px;
+      margin: 0 auto;
+    }
+    .finish-primary-cta {
+      width: 100%;
+      min-height: 54px;
+      padding: 10px 20px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 2px;
+      letter-spacing: 0.08em;
+    }
+    .finish-cta-main {
+      font-size: 19px;
+      font-weight: 700;
+      line-height: 1.08;
+    }
+    .finish-cta-sub {
+      font-size: 12px;
+      font-weight: 700;
+      letter-spacing: 0.08em;
+      opacity: 0.92;
+      color: #fff4d8;
+      line-height: 1.1;
+    }
+    .finish-cta-sub.hidden {
+      display: none;
+    }
+    .finish-secondary-row {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 9px;
+    }
+    .finish-sec-btn {
+      min-height: 46px;
+      padding: 8px 12px;
+      border-radius: 11px;
+      border: 1.5px solid rgba(0, 240, 255, 0.44);
+      background: rgba(255, 255, 255, 0.08);
+      color: #fff;
+      font-family: inherit;
+      font-size: 14px;
+      font-weight: 700;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      cursor: pointer;
+      transition: transform 0.08s ease, background 0.14s ease, border-color 0.14s ease;
+    }
+    .finish-sec-btn:hover {
+      background: rgba(0, 240, 255, 0.18);
+      border-color: var(--neon-cyan);
+    }
+    .finish-sec-btn:active {
+      transform: scale(0.96);
+    }
+    .finish-share-btn {
+      min-height: 44px;
+      padding: 7px 14px;
+      border-radius: 10px;
+      border: 1px solid rgba(255, 190, 85, 0.36);
+      background: rgba(255, 190, 85, 0.08);
+      color: #ffe8bd;
+      font-family: inherit;
+      font-size: 13px;
+      font-weight: 700;
+      letter-spacing: 0.1em;
+      text-transform: uppercase;
+      cursor: pointer;
+      transition: transform 0.08s ease, background 0.14s ease, border-color 0.14s ease;
+    }
+    .finish-share-btn:hover {
+      background: rgba(255, 190, 85, 0.18);
+      border-color: var(--sunset-gold);
+    }
+    .finish-share-btn:active {
+      transform: scale(0.97);
+    }
+    .share-feedback {
+      min-height: 16px;
+      font-size: 12px;
+      font-weight: 700;
+      letter-spacing: 0.05em;
+      color: var(--neon-cyan);
+      opacity: 0;
+      transition: opacity 0.18s ease;
+    }
+    .share-feedback.show {
+      opacity: 1;
     }
 
     @media (max-width: 560px) {
@@ -1425,6 +1602,60 @@
         font-size: 12px;
         line-height: 1.25;
       }
+      .finish-card {
+        max-width: 600px;
+        padding: 10px 16px;
+      }
+      .finish-headline {
+        font-size: 26px;
+        margin-bottom: 2px;
+      }
+      .finish-stats {
+        margin: 6px 0 6px;
+        gap: 8px;
+      }
+      .stat-box {
+        padding: 6px 8px;
+      }
+      .stat-label {
+        font-size: 11px;
+      }
+      .stat-value {
+        margin-top: 2px;
+        font-size: 16px;
+      }
+      .finish-record-row {
+        margin-bottom: 7px;
+        min-height: 20px;
+      }
+      .finish-actions {
+        max-width: 460px;
+        gap: 6px;
+      }
+      .finish-primary-cta {
+        min-height: 46px;
+        padding: 6px 18px;
+      }
+      .finish-cta-main {
+        font-size: 16px;
+      }
+      .finish-cta-sub {
+        font-size: 11px;
+      }
+      .finish-sec-btn {
+        min-height: 44px;
+        padding: 6px 12px;
+        font-size: 13px;
+      }
+      .finish-share-btn {
+        min-height: 44px;
+        padding: 4px 12px;
+        font-size: 12px;
+      }
+      .share-feedback {
+        min-height: 14px;
+        font-size: 11px;
+      }
     }
   </style>
 </head>
@@ -1633,9 +1864,9 @@
 
     <!-- Finish / Game Over Overlay -->
     <div id="screen-finish" class="screen-overlay hidden">
-      <div class="title-card" style="max-width: 540px;">
+      <div class="title-card finish-card">
         <div class="kicker">FIM DA CORRIDA</div>
-        <h2 id="finish-headline" class="game-title" style="font-size: 42px;">1º LUGAR!</h2>
+        <h2 id="finish-headline" class="game-title finish-headline">1º LUGAR!</h2>
         <p id="finish-sub" class="game-subtitle">Você dominou a avenida costeira no entardecer!</p>
 
         <div class="finish-stats">
@@ -1653,7 +1884,25 @@
           </div>
         </div>
 
-        <button id="btn-restart" class="primary-cta" type="button">CORRER NOVAMENTE</button>
+        <div id="finish-record-row" class="finish-record-row hidden">
+          <span id="finish-record-badge" class="record-badge hidden">★ NOVO RECORDE</span>
+          <span id="finish-record-best" class="record-best-text"></span>
+        </div>
+
+        <div class="finish-actions">
+          <button id="btn-finish-primary" class="primary-cta finish-primary-cta" type="button">
+            <span id="btn-finish-primary-label" class="finish-cta-main">PRÓXIMA PISTA</span>
+            <span id="btn-finish-primary-sub" class="finish-cta-sub">Zona Rural</span>
+          </button>
+
+          <div class="finish-secondary-row">
+            <button id="btn-restart" class="finish-sec-btn" type="button">REPETIR</button>
+            <button id="btn-finish-menu" class="finish-sec-btn" type="button">MENU</button>
+          </div>
+
+          <button id="btn-share" class="finish-share-btn" type="button">COMPARTILHAR</button>
+          <div id="share-feedback" class="share-feedback" aria-live="polite"></div>
+        </div>
       </div>
     </div>
   </div>

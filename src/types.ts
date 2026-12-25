@@ -658,6 +658,8 @@ export interface GameHandle {
   setRider(riderId: RiderId): void;
   setBike(bikeId: BikeId): void;
   setTrack(trackId: string): void;
+  returnToMenu(): void;
+  loadTrackAndStart(trackId: string): void;
 }
 
 declare global {
