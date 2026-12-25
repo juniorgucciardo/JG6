@@ -1,5 +1,6 @@
 import { MotoFugaGame } from './game';
 import { GENRE_LABELS } from './audio';
+import { WHEELIE_BALANCE } from './balance';
 import { getNextTrack, getOrderedTracks } from './tracks';
 import { getTrackRecord, saveRaceRecord } from './records';
 import {
@@ -97,6 +98,11 @@ async function bootstrap(): Promise<void> {
   const countdownOverlay = document.getElementById('countdown-overlay')!;
   const countdownNum = document.getElementById('countdown-num')!;
   const controlsHint = document.getElementById('controls-hint')!;
+  const wheelieMeter = document.getElementById('wheelie-meter');
+  const wheelieFill = document.getElementById('wheelie-fill');
+  const wheelieMarker = document.getElementById('wheelie-marker');
+  const wheelieBonus = document.getElementById('wheelie-bonus');
+  const wheelieBtn = document.getElementById('t-wheelie');
 
   const trackListEl = document.getElementById('track-list')!;
   const riderListEl = document.getElementById('rider-list')!;
@@ -146,17 +152,19 @@ async function bootstrap(): Promise<void> {
   };
 
   const updateControlsHint = () => {
+    const wheelieTouchHint = WHEELIE_BALANCE.enabled ? ' &nbsp;•&nbsp; <strong>GRAU</strong> Empinar' : '';
+    const wheelieDesktopHint = WHEELIE_BALANCE.enabled ? ' &nbsp;•&nbsp; <strong>E</strong> Grau' : '';
     if (isTouch) {
       if (selectedMobileMode === 'giroscopio') {
         controlsHint.innerHTML =
-          '<strong>INCLINE O CELULAR</strong> Virar &nbsp;•&nbsp; <strong>FREIO / DRIFT</strong> Frear (reto) ou Drift (curva) &nbsp;•&nbsp; <strong>NITRO</strong> Toque curto (25%) ou segure/2x (Tudo)';
+          `<strong>INCLINE O CELULAR</strong> Virar &nbsp;•&nbsp; <strong>FREIO / DRIFT</strong> Frear (reto) ou Drift (curva) &nbsp;•&nbsp; <strong>NITRO</strong> Toque curto (25%) ou segure/2x (Tudo)${wheelieTouchHint}`;
       } else {
         controlsHint.innerHTML =
-          '<strong>DESLIZE ◀ ▶</strong> Virar &nbsp;•&nbsp; <strong>FREIO / DRIFT</strong> Frear (reto) ou Drift (curva) &nbsp;•&nbsp; <strong>NITRO</strong> Toque curto (25%) ou segure/2x (Tudo)';
+          `<strong>DESLIZE ◀ ▶</strong> Virar &nbsp;•&nbsp; <strong>FREIO / DRIFT</strong> Frear (reto) ou Drift (curva) &nbsp;•&nbsp; <strong>NITRO</strong> Toque curto (25%) ou segure/2x (Tudo)${wheelieTouchHint}`;
       }
     } else {
       controlsHint.innerHTML =
-        '<strong>W/S ou ↑/↓</strong> Acelerar / Frear / Ar &nbsp;•&nbsp; <strong>A/D ou ←/→</strong> Virar &nbsp;•&nbsp; <strong>SHIFT</strong> Freio / Drift &nbsp;•&nbsp; <strong>ESPAÇO</strong> Nitro (Toque 25% / Segure ou 2x Tudo) &nbsp;•&nbsp; <strong>C</strong> Câmera &nbsp;•&nbsp; <strong>M</strong> Música';
+        `<strong>W/S ou ↑/↓</strong> Acelerar / Frear / Ar &nbsp;•&nbsp; <strong>A/D ou ←/→</strong> Virar &nbsp;•&nbsp; <strong>SHIFT</strong> Freio / Drift &nbsp;•&nbsp; <strong>ESPAÇO</strong> Nitro (Toque 25% / Segure ou 2x Tudo)${wheelieDesktopHint} &nbsp;•&nbsp; <strong>C</strong> Câmera &nbsp;•&nbsp; <strong>M</strong> Música`;
     }
   };
 
@@ -215,11 +223,18 @@ async function bootstrap(): Promise<void> {
       screenFinish.classList.toggle('hidden', screen !== 'gameover');
       hud.classList.toggle('visible', screen === 'playing' || screen === 'paused');
       const showTouch = screen === 'playing' && game.input.isCoarsePointer();
+      const showWheelieUi = screen === 'playing' && WHEELIE_BALANCE.enabled;
       const isGyro = game.input.getMobileControlMode() === 'giroscopio';
       touchControls.classList.toggle('active', showTouch);
+      touchControls.classList.toggle('wheelie-on', showWheelieUi);
       hud.classList.toggle('touch-on', showTouch);
+      hud.classList.toggle('wheelie-on', showWheelieUi);
       touchControls.classList.toggle('gyro-mode', isGyro);
       hud.classList.toggle('gyro-mode', isGyro);
+      if (!showWheelieUi) {
+        wheelieMeter?.classList.remove('show', 'warning');
+        wheelieBtn?.classList.remove('warning');
+      }
 
       if (screen === 'title') {
         calloutBanner.classList.remove('show');
@@ -337,8 +352,27 @@ async function bootstrap(): Promise<void> {
 
       // Keep touch-on synced if pointer becomes touch mid-race
       const showTouch = snap.screen === 'playing' && game.input.isCoarsePointer();
+      const showWheelieUi = snap.screen === 'playing' && snap.wheelieEnabled;
       touchControls.classList.toggle('active', showTouch);
+      touchControls.classList.toggle('wheelie-on', showWheelieUi);
       hud.classList.toggle('touch-on', showTouch);
+      hud.classList.toggle('wheelie-on', showWheelieUi);
+
+      // Compact Wheelie Balance Meter (shown ONLY while wheelieActive === true during active race)
+      if (wheelieMeter) {
+        const showMeter = showWheelieUi && snap.wheelieActive;
+        wheelieMeter.classList.toggle('show', showMeter);
+        wheelieMeter.classList.toggle('warning', showMeter && snap.wheelieWarning);
+        wheelieBtn?.classList.toggle('warning', showMeter && snap.wheelieWarning);
+        if (showMeter) {
+          const pct = Math.max(0, Math.min(100, Math.round(snap.wheelieAngle * 100)));
+          if (wheelieFill) wheelieFill.style.width = `${pct}%`;
+          if (wheelieMarker) wheelieMarker.style.left = `${pct}%`;
+          if (wheelieBonus) {
+            wheelieBonus.textContent = snap.wheeliePendingNitro > 0 ? `+${snap.wheeliePendingNitro}%` : 'EQ.';
+          }
+        }
+      }
 
       airHint.classList.toggle('show', snap.airborne && !game.input.isCoarsePointer());
 

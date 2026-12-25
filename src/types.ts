@@ -580,6 +580,7 @@ export interface InputState {
   steer: number; // -1 (left) .. +1 (right)
   drift: boolean;
   turbo: boolean;
+  wheelie: boolean;
   airPitch: number; // -1 (nose down) .. +1 (nose up)
 }
 
@@ -598,6 +599,11 @@ export interface GameSnapshot {
   turbo: number;
   turboActive: boolean;
   nitroMode: NitroMode;
+  wheelieEnabled: boolean;
+  wheelieActive: boolean;
+  wheelieAngle: number;
+  wheelieWarning: boolean;
+  wheeliePendingNitro: number;
   wanted: number;
   wantedLevel: number;
   activePoliceCount: number;

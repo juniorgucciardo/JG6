@@ -5,6 +5,24 @@ import { RacingAudio } from './audio';
 import { InputManager } from './input';
 import { warmupShaders } from './shaderWarmup';
 import {
+  HELICOPTER_BALANCE,
+  POLICE_BALANCE,
+  RACE_PRESSURE_BALANCE,
+  RIVALS_BALANCE,
+  WHEELIE_BALANCE,
+  getHelicopterIntensity,
+  getHelicopterPlayerTargetChance,
+  getPoliceAggression,
+  getPoliceBand,
+  getPoliceBandConfig,
+  getPoliceBandFraction,
+  getPoliceStarReactionSec,
+  getRivalTargetRubberBand,
+  getWantedNorm,
+  getWantedStars,
+  getWheelieNitroRate,
+} from './balance';
+import {
   BIKES,
   CAMERA_LABELS,
   CHARACTERS,
@@ -200,13 +218,6 @@ const CAMERA_ORDER: CameraMode[] = ['distante', 'padrao', 'baixa'];
 const PLAYER_BASE_NORMAL_SPEED = 54.5;
 const PLAYER_BASE_NORMAL_ACCEL = 20.0;
 const PLAYER_LAUNCH_SPEED = 14.0;
-const MAX_ACTIVE_POLICE = 1;
-const WANTED_MIN_CHASE = 0.5;
-const POLICE_HITS_TO_TAKEDOWN = 3;
-const POLICE_HALF_L = 2.35;
-const POLICE_HALF_W = 1.08;
-const RIVAL_RIGHT_LANE_NORMS = [4.4 / 17.2, 7.6 / 17.2, 10.8 / 17.2, 14.0 / 17.2];
-const RIVAL_LEFT_LANE_NORMS = [-13.4 / 17.2, -9.2 / 17.2, -5.0 / 17.2];
 
 export class MotoFugaGame {
   private canvas: HTMLCanvasElement;
@@ -282,7 +293,7 @@ export class MotoFugaGame {
   private recentSuperNitroTimer = 0;
   private pWanted = 0; // 0..100
   private pWantedDecayDelay = 0;
-  private policeSpawnTimer = 12;
+  private policeSpawnTimer: number = POLICE_BALANCE.spawn.initialFieldTimerSec;
   private policeEvadeCooldown = 0;
   private policeCalloutCooldown = 0;
   private policeHits = 0;
@@ -306,6 +317,28 @@ export class MotoFugaGame {
   private pNearMisses = 0;
   private pLastLapAnnounced = 1;
   private pPos = 1;
+
+  // Optional Wheelie ("GRAU") primitive state (zero allocation per frame)
+  private wheelieActive = false;
+  private wheelieAngle = 0; // 0..1 normalized
+  private wheelieHoldTime = 0;
+  private wheeliePendingNitro = 0;
+  private wheelieEnteredRamp = false;
+  private wheelieAirStyled = false;
+  private wheelieCooldown = 0;
+  private wheelieWarningActive = false;
+  private wheelieGraceTimer = 0;
+  private wheelieFlipGraceTimer = 0;
+  private wheelieOscPhase = 0;
+  private wheelieSparkTimer = 0;
+  private wheelieKickTimer = 0;
+  private wheelieWobbleRoll = 0;
+  private wheelieCamBlend = 0;
+  private wheelieMicroShake = 0;
+  private wheelieHapticCooldown = 0;
+  private wheelieWasWarning = false;
+  private playerRearPivotZ = 0.68;
+  private playerRearPivotY = 0.28;
 
   // Starting grid countdown state
   private countdownTimer = 0;
@@ -387,19 +420,19 @@ export class MotoFugaGame {
   private heliTailRotor: THREE.Object3D | null = null;
   private heliSpotCone: THREE.Mesh | null = null;
   private heliSpotMat: THREE.MeshBasicMaterial | null = null;
-  private heliPatrolOffset = 22;
-  private heliPatrolPhase = 0.5;
+  private heliPatrolOffset: number = HELICOPTER_BALANCE.patrol.initialOffset;
+  private heliPatrolPhase: number = HELICOPTER_BALANCE.patrol.initialPhase;
   private heliSpotMode: 'searching' | 'locking' = 'searching';
-  private heliSpotTimer = 6.5;
+  private heliSpotTimer: number = HELICOPTER_BALANCE.spotlightAndCadence.initialFieldTimerSec;
   private heliSpotSweepPhase = 0;
-  private heliLockDuration = 0.85;
+  private heliLockDuration: number = HELICOPTER_BALANCE.spotlightAndCadence.defaultLockDurationSec;
   private heliTargetKind: 'player' | 'rival' | 'none' = 'none';
   private heliTargetRivalIdx = -1;
   private heliSpotGroundS = 34;
   private heliSpotGroundLat = 0;
   private heliTunnelState: 'pursuing' | 'approaching' | 'in_tunnel' | 'exiting' = 'pursuing';
   private heliExitTimer = 0;
-  private heliAudioLevel = 0.85;
+  private heliAudioLevel: number = HELICOPTER_BALANCE.patrol.initialAudioLevel;
   private tunnelAudioMix = 0;
   private playerInTunnel = false;
   private playerTunnelVisualMix = 0;
@@ -1067,6 +1100,13 @@ export class MotoFugaGame {
     this.playerBikeModel = bike;
     this.playerWheelF = bike.getObjectByName('WheelFront') ?? null;
     this.playerWheelR = bike.getObjectByName('WheelRear') ?? null;
+    if (this.playerWheelR && this.playerWheelR.position.z < -0.1) {
+      this.playerRearPivotZ = Math.abs(this.playerWheelR.position.z);
+      this.playerRearPivotY = Math.max(0.22, this.playerWheelR.position.y);
+    } else {
+      this.playerRearPivotZ = 0.68;
+      this.playerRearPivotY = 0.28;
+    }
 
     // Dual-layer Turbo Exhaust Flame reusing shared geometries & materials
     const makeFlameGroup = () => {
@@ -1352,7 +1392,9 @@ export class MotoFugaGame {
       this.scene.add(clone);
       const initS = 20;
       const initCarriageCenter = this.track.getCarriagewayCenterAt(initS);
-      const initHalfSpan = (this.track.getRoadHalfWidthAt(initS) - this.track.getMedianHalfWidthAt(initS)) * 0.3;
+      const initHalfSpan =
+        (this.track.getRoadHalfWidthAt(initS) - this.track.getMedianHalfWidthAt(initS)) *
+        RIVALS_BALANCE.steeringAndDodge.preferredSpanNormal;
       const initLat = initCarriageCenter + char.preferredLaneOffset * initHalfSpan;
       this.rivals.push({
         character: char,
@@ -1366,17 +1408,21 @@ export class MotoFugaGame {
         airPitch: 0,
         speed: 0,
         lean: 0,
-        laneTimer: 0.8 + idx * 0.35,
-        linePhase: idx * 1.37,
+        laneTimer:
+          RIVALS_BALANCE.gridAndLaunch.initLaneTimerBaseSec +
+          idx * RIVALS_BALANCE.gridAndLaunch.initLaneTimerStepSec,
+        linePhase: idx * RIVALS_BALANCE.gridAndLaunch.initLinePhaseStep,
         oncoming: false,
         oncomingTimer: 0,
         rubberBandMult: 1.0,
         inFarAheadBand: false,
-        nitro: 35,
+        nitro: RIVALS_BALANCE.gridAndLaunch.initialNitro,
         turboActive: false,
         nitroMode: 'none',
         turboTimer: 0,
-        turboCooldown: 2.5 + idx * 0.9,
+        turboCooldown:
+          RIVALS_BALANCE.gridAndLaunch.initialTurboCooldownBaseSec +
+          idx * RIVALS_BALANCE.gridAndLaunch.initialTurboCooldownStepSec,
         landingBoostTimer: 0,
         boostVisualTimer: 0,
         recentDodgeTimer: 0,
@@ -1423,7 +1469,9 @@ export class MotoFugaGame {
         : this.track.lateralToNormalized(s, this.track.getCarriagewayCenterAt(s));
       const lat = this.track.normalizedToLateral(s, latNorm);
       const carriageCenter = this.track.getCarriagewayCenterAt(s);
-      const halfSpan = (this.track.getRoadHalfWidthAt(s) - this.track.getMedianHalfWidthAt(s)) * 0.3;
+      const halfSpan =
+        (this.track.getRoadHalfWidthAt(s) - this.track.getMedianHalfWidthAt(s)) *
+        RIVALS_BALANCE.steeringAndDodge.preferredSpanNormal;
 
       r.s = s;
       r.lateralNorm = latNorm;
@@ -1435,16 +1483,20 @@ export class MotoFugaGame {
       r.airPitch = 0;
       r.speed = 0;
       r.lean = 0;
-      r.laneTimer = 0.7 + i * 0.3;
+      r.laneTimer =
+        RIVALS_BALANCE.gridAndLaunch.gridLaneTimerBaseSec +
+        i * RIVALS_BALANCE.gridAndLaunch.gridLaneTimerStepSec;
       r.oncoming = false;
       r.oncomingTimer = 0;
       r.rubberBandMult = 1.0;
       r.inFarAheadBand = false;
-      r.nitro = 35;
+      r.nitro = RIVALS_BALANCE.gridAndLaunch.initialNitro;
       r.turboActive = false;
       r.nitroMode = 'none';
       r.turboTimer = 0;
-      r.turboCooldown = 2.5 + i * 0.9;
+      r.turboCooldown =
+        RIVALS_BALANCE.gridAndLaunch.initialTurboCooldownBaseSec +
+        i * RIVALS_BALANCE.gridAndLaunch.initialTurboCooldownStepSec;
       r.landingBoostTimer = 0;
       r.boostVisualTimer = 0;
       r.recentDodgeTimer = 0;
@@ -2004,7 +2056,7 @@ export class MotoFugaGame {
     this.policeBlueHaloMat = blueHaloMat;
     this.policeBeaconMat = beaconMat;
 
-    for (let i = 0; i < 3; i++) {
+    for (let i = 0; i < POLICE_BALANCE.poolSize; i++) {
       const clone = template.clone(true);
 
       clone.traverse((o) => {
@@ -2065,19 +2117,20 @@ export class MotoFugaGame {
 
       clone.visible = false;
       this.scene.add(clone);
-      const polInitNorm = i % 2 === 0 ? 5.4 / 17.2 : 13.0 / 17.2;
-      const polInitLat = this.track.normalizedToLateral(-200, polInitNorm);
+      const polInitNorm =
+        i % 2 === 0 ? POLICE_BALANCE.poolInit.laneNormEven : POLICE_BALANCE.poolInit.laneNormOdd;
+      const polInitLat = this.track.normalizedToLateral(POLICE_BALANCE.poolInit.setupOffsetS, polInitNorm);
       this.police.push({
         state: 'inactive',
         attackPhase: 'none',
         active: false,
-        s: -200,
+        s: POLICE_BALANCE.poolInit.setupOffsetS,
         lateralNorm: polInitNorm,
         lateral: polInitLat,
         latVel: 0,
         visualYaw: 0,
         holdLaneLat: polInitLat,
-        speed: 60,
+        speed: POLICE_BALANCE.poolInit.setupSpeed,
         height: 0,
         vy: 0,
         airPitch: 0,
@@ -2190,7 +2243,7 @@ export class MotoFugaGame {
       polygonOffsetUnits: -3,
     });
 
-    for (let i = 0; i < 6; i++) {
+    for (let i = 0; i < HELICOPTER_BALANCE.flarePoolSize; i++) {
       const g = new THREE.Group();
       const stick = new THREE.Mesh(flareGeo, flareMat);
       stick.position.y = 0.34;
@@ -2221,7 +2274,7 @@ export class MotoFugaGame {
         ring,
         inFlight: false,
         flightTime: 0,
-        flightDuration: 1.25,
+        flightDuration: HELICOPTER_BALANCE.flare.flightDurationSec,
         startPos: new THREE.Vector3(),
         targetPos: new THREE.Vector3(),
         worldPos: new THREE.Vector3(),
@@ -2676,6 +2729,14 @@ export class MotoFugaGame {
   public pause(): void {
     if (this.screen !== 'playing') return;
     this.screen = 'paused';
+    this.resetWheelieState(0);
+    for (const sp of this.sparks) {
+      sp.life = 0;
+      sp.mesh.visible = false;
+    }
+    this.syncVisuals(0);
+    this.snapChaseCamera();
+    this.audio.stopWheelieScrape();
     this.audio.updateContinuous(0, false, 0, false, false, 0);
     this.callbacks.onScreenChange('paused');
     this.callbacks.onHudUpdate(this.getSnapshot());
@@ -2690,6 +2751,7 @@ export class MotoFugaGame {
   }
 
   public returnToMenu(): void {
+    this.audio.stopWheelieScrape();
     this.audio.updateContinuous(0, false, 0, false, false, 0);
     this.resetRaceState(false);
     this.screen = 'title';
@@ -2903,7 +2965,8 @@ export class MotoFugaGame {
     this.recentSuperNitroTimer = 0;
     this.pWanted = 0;
     this.pWantedDecayDelay = 0;
-    this.policeSpawnTimer = 1.0 + Math.random() * 0.8;
+    this.policeSpawnTimer =
+      POLICE_BALANCE.spawn.delayMinSec + Math.random() * POLICE_BALANCE.spawn.delaySpanSec;
     this.policeEvadeCooldown = 0;
     this.policeCalloutCooldown = 0;
     this.policeHits = 0;
@@ -2927,19 +2990,22 @@ export class MotoFugaGame {
     this.pNearMisses = 0;
     this.pLastLapAnnounced = 1;
     this.pPos = 6;
-    this.heliPatrolOffset = 22;
-    this.heliPatrolPhase = 0.5;
+    this.resetWheelieState(0);
+    this.heliPatrolOffset = HELICOPTER_BALANCE.patrol.initialOffset;
+    this.heliPatrolPhase = HELICOPTER_BALANCE.patrol.initialPhase;
     this.heliSpotMode = 'searching';
-    this.heliSpotTimer = 2.5 + Math.random() * 1.3;
+    this.heliSpotTimer =
+      HELICOPTER_BALANCE.spotlightAndCadence.initialDelayMinSec +
+      Math.random() * HELICOPTER_BALANCE.spotlightAndCadence.initialDelaySpanSec;
     this.heliSpotSweepPhase = 0;
-    this.heliLockDuration = 0.85;
+    this.heliLockDuration = HELICOPTER_BALANCE.spotlightAndCadence.defaultLockDurationSec;
     this.heliTargetKind = 'none';
     this.heliTargetRivalIdx = -1;
-    this.heliSpotGroundS = this.pS + 26;
+    this.heliSpotGroundS = this.pS + HELICOPTER_BALANCE.spotlightAndCadence.initialGroundOffsetS;
     this.heliSpotGroundLat = this.pLateral;
     this.heliTunnelState = 'pursuing';
     this.heliExitTimer = 0;
-    this.heliAudioLevel = 0.85;
+    this.heliAudioLevel = HELICOPTER_BALANCE.patrol.initialAudioLevel;
     this.tunnelAudioMix = 0;
     this.playerInTunnel = false;
     this.playerTunnelVisualMix = 0;
@@ -2968,13 +3034,14 @@ export class MotoFugaGame {
       p.state = 'inactive';
       p.attackPhase = 'none';
       p.active = false;
-      p.s = this.pS - 120;
-      p.lateralNorm = i % 2 === 0 ? 5.4 / 17.2 : 13.0 / 17.2;
+      p.s = this.pS + POLICE_BALANCE.poolInit.resetOffsetS;
+      p.lateralNorm =
+        i % 2 === 0 ? POLICE_BALANCE.poolInit.laneNormEven : POLICE_BALANCE.poolInit.laneNormOdd;
       p.lateral = this.track.normalizedToLateral(p.s, p.lateralNorm);
       p.latVel = 0;
       p.visualYaw = 0;
       p.holdLaneLat = p.lateral;
-      p.speed = 54;
+      p.speed = POLICE_BALANCE.poolInit.resetSpeed;
       p.height = 0;
       p.vy = 0;
       p.airPitch = 0;
@@ -3059,7 +3126,7 @@ export class MotoFugaGame {
     if (totalRaceDist > 1) {
       return Math.max(0, Math.min(1, this.pS / totalRaceDist));
     }
-    return Math.max(0, Math.min(1, this.pRaceTime / 150));
+    return Math.max(0, Math.min(1, this.pRaceTime / RACE_PRESSURE_BALANCE.fallbackRaceDurationSec));
   }
 
   private deactivatePoliceAgent(p: PoliceAgent): void {
@@ -3098,23 +3165,34 @@ export class MotoFugaGame {
   private addWanted(amount: number): void {
     const prevLevel = this.getWantedLevel();
     const rate = this.track.config.wantedGainRate ?? 1.0;
-    const progressMult = 1.0 + 0.35 * this.getRaceProgressNorm();
-    this.pWanted = Math.min(100, this.pWanted + amount * rate * progressMult);
-    this.pWantedDecayDelay = 8.0;
-    // Ensure rapid cruiser spawn (1.0s..1.8s) as soon as WANTED_MIN_CHASE is reached without active cooldown
-    if (this.pWanted >= WANTED_MIN_CHASE && this.policeEvadeCooldown <= 0 && this.policeSpawnTimer > 1.8) {
-      this.policeSpawnTimer = 1.0 + Math.random() * 0.8;
+    const progressMult = 1.0 + RACE_PRESSURE_BALANCE.wantedGainProgressBonus * this.getRaceProgressNorm();
+    this.pWanted = Math.min(
+      RACE_PRESSURE_BALANCE.maxWanted,
+      this.pWanted + amount * rate * progressMult
+    );
+    this.pWantedDecayDelay = RACE_PRESSURE_BALANCE.wantedDecayDelaySec;
+    // Ensure rapid cruiser spawn (1.0s..1.8s) as soon as wantedMinChase is reached without active cooldown
+    if (
+      this.pWanted >= RACE_PRESSURE_BALANCE.wantedMinChase &&
+      this.policeEvadeCooldown <= 0 &&
+      this.policeSpawnTimer > POLICE_BALANCE.spawn.delayMaxSec
+    ) {
+      this.policeSpawnTimer =
+        POLICE_BALANCE.spawn.delayMinSec + Math.random() * POLICE_BALANCE.spawn.delaySpanSec;
     }
     const newLevel = this.getWantedLevel();
-    if (newLevel > prevLevel && newLevel >= 2 && this.policeCalloutCooldown <= 0) {
+    if (
+      newLevel > prevLevel &&
+      newLevel >= RACE_PRESSURE_BALANCE.calloutMinStars &&
+      this.policeCalloutCooldown <= 0
+    ) {
       this.callbacks.onCallout(`PROCURADO ★${newLevel}!`, 'warn');
-      this.policeCalloutCooldown = 2.0;
+      this.policeCalloutCooldown = RACE_PRESSURE_BALANCE.calloutCooldownSec;
     }
   }
 
   private getWantedLevel(): number {
-    if (this.pWanted < WANTED_MIN_CHASE) return 0;
-    return Math.min(5, Math.ceil(this.pWanted / 20));
+    return getWantedStars(this.pWanted);
   }
 
   private startLoop(): void {
@@ -3264,7 +3342,10 @@ export class MotoFugaGame {
           this.goBannerTimer = 0.68;
           this.pSpeed = PLAYER_LAUNCH_SPEED;
           this.rivals.forEach((r) => {
-            r.speed = PLAYER_LAUNCH_SPEED * (0.90 + 0.12 * r.character.accelMod);
+            r.speed =
+              PLAYER_LAUNCH_SPEED *
+              (RIVALS_BALANCE.gridAndLaunch.launchSpeedBaseMult +
+                RIVALS_BALANCE.gridAndLaunch.launchSpeedAccelModWeight * r.character.accelMod);
           });
         } else {
           this.track.setStartLights(stage);
@@ -3376,28 +3457,46 @@ export class MotoFugaGame {
     // 2. Longitudinal speed & acceleration (subtly calmer pace + gentle uphill/downhill slope physics)
     const slopeSin = Math.sin(curSample.slopeAngle); // >0 uphill (subida), <0 downhill (descida)
     const slopeTopSpeedMult = this.pAirborne ? 1.0 : 1.0 - slopeSin * 1.45;
-    const wobbleFrac = this.pWobbleTimer > 0 ? Math.min(1, this.pWobbleTimer / 1.25) : 0;
-    const wobbleSpeedMult = 1.0 - wobbleFrac * 0.14;
+    const polRamHit = POLICE_BALANCE.combatAndTakedown.ramHit;
+    const polTakedown = POLICE_BALANCE.combatAndTakedown.takedown;
+    const wobbleFrac = this.pWobbleTimer > 0 ? Math.min(1, this.pWobbleTimer / polRamHit.wobbleDurationSec) : 0;
+    const wobbleSpeedMult = 1.0 - wobbleFrac * polRamHit.wobbleSpeedPenalty;
     // Takedown recovery pacing (~1.55s real time loss before full acceleration returns)
     const crashRecAccelMult =
-      this.pCrashRecoveryTimer > 1.0
-        ? 0.22
+      this.pCrashRecoveryTimer > polTakedown.recoveryPhase1ThresholdSec
+        ? polTakedown.recoveryPhase1AccelMult
         : this.pCrashRecoveryTimer > 0
-        ? 0.35 + (1.0 - this.pCrashRecoveryTimer) * 0.65
+        ? polTakedown.recoveryPhase2AccelBase +
+          (polTakedown.recoveryPhase1ThresholdSec - this.pCrashRecoveryTimer) * polTakedown.recoveryPhase2AccelSpan
         : 1.0;
     const crashRecSpeedMult =
-      this.pCrashRecoveryTimer > 1.0
-        ? 0.30
+      this.pCrashRecoveryTimer > polTakedown.recoveryPhase1ThresholdSec
+        ? polTakedown.recoveryPhase1SpeedMult
         : this.pCrashRecoveryTimer > 0
-        ? 0.38 + (1.0 - this.pCrashRecoveryTimer) * 0.62
+        ? polTakedown.recoveryPhase2SpeedBase +
+          (polTakedown.recoveryPhase1ThresholdSec - this.pCrashRecoveryTimer) * polTakedown.recoveryPhase2SpeedSpan
         : 1.0;
 
     const sidewalkSpeedMult =
       onSidewalk && curSample.edgeType === 'beach_stalls' ? bikeCfg.sidewalkGrip : 1.0;
+    const wheelieSpeedMult =
+      WHEELIE_BALANCE.enabled && this.wheelieActive && !this.pAirborne && this.pNitroMode === 'none'
+        ? this.wheelieAngle >= WHEELIE_BALANCE.highZoneWarning
+          ? WHEELIE_BALANCE.dangerZoneSpeedMultiplier
+          : this.wheelieAngle >= WHEELIE_BALANCE.sweetSpotMin
+          ? WHEELIE_BALANCE.sweetSpotSpeedMultiplier
+          : 1.0
+        : 1.0;
     const baseMaxSpeed = this.pNitroMode === 'blue' ? 85 : this.pNitroMode === 'red' ? 71 : PLAYER_BASE_NORMAL_SPEED;
     const baseAccel = this.pNitroMode === 'blue' ? 51 : this.pNitroMode === 'red' ? 36 : PLAYER_BASE_NORMAL_ACCEL;
     const maxSpeed =
-      baseMaxSpeed * speedStatMult * sidewalkSpeedMult * slopeTopSpeedMult * wobbleSpeedMult * crashRecSpeedMult;
+      baseMaxSpeed *
+      speedStatMult *
+      sidewalkSpeedMult *
+      wheelieSpeedMult *
+      slopeTopSpeedMult *
+      wobbleSpeedMult *
+      crashRecSpeedMult;
     const accel = baseAccel * bikeCfg.accelMult * riderCfg.accelMod * crashRecAccelMult;
     const straightBraking = !this.pAirborne && !this.pTurboActive && inp.drift && Math.abs(inp.steer) <= 0.15;
     if (straightBraking) {
@@ -3436,20 +3535,238 @@ export class MotoFugaGame {
       }
     }
 
+    // 3b. Optional Wheelie ("GRAU") balance physics (100% bypassed when WHEELIE_BALANCE.enabled === false)
+    if (WHEELIE_BALANCE.enabled) {
+      if (this.wheelieCooldown > 0) {
+        this.wheelieCooldown = Math.max(0, this.wheelieCooldown - dt);
+      }
+      if (this.wheelieKickTimer > 0) {
+        this.wheelieKickTimer = Math.max(0, this.wheelieKickTimer - dt);
+      }
+      if (this.wheelieHapticCooldown > 0) {
+        this.wheelieHapticCooldown = Math.max(0, this.wheelieHapticCooldown - dt);
+      }
+      const speedNorm = this.pSpeed / PLAYER_BASE_NORMAL_SPEED;
+      const canPumpGround =
+        this.wheelieCooldown <= 0 &&
+        this.pCrashRecoveryTimer <= 0.15 &&
+        this.pNitroMode === 'none' &&
+        !this.pDrifting &&
+        speedNorm >= WHEELIE_BALANCE.minSpeedNorm;
+
+      if (this.pNitroMode !== 'none') {
+        // Active nitro: do not accumulate pending nitro and lower the front wheel smoothly
+        this.wheelieMicroShake = 0;
+        this.wheelieWobbleRoll = 0;
+        this.wheelieFlipGraceTimer = 0;
+        this.wheelieWasWarning = false;
+        if (this.wheelieActive || this.wheelieAngle > 0) {
+          this.wheelieAngle = Math.max(0, this.wheelieAngle - WHEELIE_BALANCE.nitroLowerRate * dt);
+          this.wheelieWarningActive = false;
+          if (this.wheelieAngle <= WHEELIE_BALANCE.settleThreshold) {
+            this.resetWheelieState(0);
+          }
+        }
+      } else if (this.pAirborne) {
+        // Airborne: freeze continuous nitro charge and allow gentle pitch/leveling control
+        this.wheelieMicroShake = 0;
+        this.wheelieWobbleRoll = 0;
+        this.wheelieFlipGraceTimer = 0;
+        this.wheelieWasWarning = false;
+        if (this.wheelieActive) {
+          const airDelta = inp.wheelie
+            ? WHEELIE_BALANCE.riseRate * WHEELIE_BALANCE.airControlMultiplier
+            : -WHEELIE_BALANCE.fallRate * WHEELIE_BALANCE.airControlMultiplier;
+          this.wheelieAngle = Math.max(
+            0,
+            Math.min(WHEELIE_BALANCE.flipThreshold - 0.05, this.wheelieAngle + airDelta * dt)
+          );
+          this.wheelieWarningActive = this.wheelieAngle >= WHEELIE_BALANCE.highZoneWarning;
+          if (!WHEELIE_BALANCE.freezeChargeWhileAirborne && this.wheelieAngle >= WHEELIE_BALANCE.sweetSpotMin) {
+            this.wheelieHoldTime += dt;
+            this.wheeliePendingNitro = Math.min(
+              WHEELIE_BALANCE.maxRewardPerWheelie,
+              this.wheeliePendingNitro + getWheelieNitroRate(this.wheelieHoldTime) * dt
+            );
+          }
+        }
+      } else {
+        // Grounded pump-to-balance control with progressive damping near sweetSpot
+        if (inp.wheelie && canPumpGround) {
+          if (!this.wheelieActive) {
+            this.wheelieActive = true;
+            this.wheelieKickTimer = 0.18;
+          }
+          let riseMult = 1.0;
+          if (this.wheelieAngle < WHEELIE_BALANCE.sweetSpotMin) {
+            riseMult = 1.0 - (this.wheelieAngle / Math.max(0.01, WHEELIE_BALANCE.sweetSpotMin)) * 0.18;
+          } else if (this.wheelieAngle < WHEELIE_BALANCE.sweetSpotMax) {
+            const t =
+              (this.wheelieAngle - WHEELIE_BALANCE.sweetSpotMin) /
+              Math.max(0.01, WHEELIE_BALANCE.sweetSpotMax - WHEELIE_BALANCE.sweetSpotMin);
+            riseMult = 0.82 - t * (0.82 - WHEELIE_BALANCE.sweetSpotRiseDamping);
+          } else {
+            riseMult = WHEELIE_BALANCE.sweetSpotRiseDamping;
+          }
+          this.wheelieAngle += WHEELIE_BALANCE.riseRate * riseMult * dt;
+        } else if (this.wheelieActive) {
+          this.wheelieAngle -= WHEELIE_BALANCE.fallRate * dt;
+        }
+
+        if (this.wheelieActive) {
+          // Progressive instability, gentle oscillation & subtle curve torque
+          this.wheelieOscPhase += dt * (4.0 + Math.min(3.2, this.wheelieHoldTime * 0.55));
+          const speedExcess = Math.max(0, speedNorm - WHEELIE_BALANCE.minSpeedNorm);
+          const instability =
+            WHEELIE_BALANCE.instabilityBase +
+            this.wheelieHoldTime * WHEELIE_BALANCE.instabilityTimeScale +
+            speedExcess * WHEELIE_BALANCE.highSpeedInstabilityBonus;
+          const osc = Math.sin(this.wheelieOscPhase) * instability;
+          const tipBias =
+            this.wheelieAngle > WHEELIE_BALANCE.sweetSpotMax
+              ? (this.wheelieAngle - WHEELIE_BALANCE.sweetSpotMax) * 1.05
+              : 0;
+          const curveTorque =
+            Math.abs(curSample.curvature) * this.pSpeed * WHEELIE_BALANCE.curveTorqueFactor * dt;
+          this.wheelieAngle += (osc + tipBias) * dt + curveTorque;
+          if (this.wheelieAngle < 0) this.wheelieAngle = 0;
+
+          // Top flip grace window (allows clutch saves by releasing before flipGraceSec expires)
+          if (this.wheelieAngle >= WHEELIE_BALANCE.flipThreshold) {
+            this.wheelieAngle = Math.min(1.0, this.wheelieAngle);
+            this.wheelieFlipGraceTimer += dt;
+            if (this.wheelieFlipGraceTimer >= WHEELIE_BALANCE.flipGraceSec) {
+              this.triggerWheelieFail();
+            }
+          } else if (this.wheelieFlipGraceTimer > 0) {
+            this.wheelieFlipGraceTimer = Math.max(0, this.wheelieFlipGraceTimer - dt * 2.5);
+          }
+
+          if (this.wheelieActive) {
+            if (this.wheelieAngle <= WHEELIE_BALANCE.settleThreshold && !inp.wheelie) {
+              // Front wheel touched down smoothly: pay out only if held past minHoldForRewardSec
+              if (
+                this.wheelieHoldTime >= WHEELIE_BALANCE.minHoldForRewardSec &&
+                this.wheeliePendingNitro >= 1
+              ) {
+                const reward = Math.min(
+                  WHEELIE_BALANCE.maxRewardPerWheelie,
+                  Math.round(this.wheeliePendingNitro)
+                );
+                this.pTurbo = Math.min(100, this.pTurbo + reward);
+                this.pScore += reward * 10;
+                const label = this.wheelieAirStyled
+                  ? `GRAU AÉREO! +${reward}%`
+                  : `GRAU! +${reward}% NITRO`;
+                this.callbacks.onCallout(label, this.wheelieAirStyled ? 'cyan' : 'gold');
+              }
+              this.resetWheelieState(0);
+            } else {
+              // Accumulate pending nitro only inside the safe sweetSpot..flipThreshold zone
+              if (
+                this.wheelieAngle >= WHEELIE_BALANCE.sweetSpotMin &&
+                this.wheelieAngle < WHEELIE_BALANCE.flipThreshold
+              ) {
+                this.wheelieHoldTime += dt;
+                this.wheelieGraceTimer = WHEELIE_BALANCE.landingGraceSec;
+                this.wheeliePendingNitro = Math.min(
+                  WHEELIE_BALANCE.maxRewardPerWheelie,
+                  this.wheeliePendingNitro + getWheelieNitroRate(this.wheelieHoldTime) * dt
+                );
+                if (WHEELIE_BALANCE.wantedGainPerSec > 0) {
+                  this.addWanted(WHEELIE_BALANCE.wantedGainPerSec * dt);
+                }
+              } else if (this.wheelieGraceTimer > 0) {
+                this.wheelieGraceTimer = Math.max(0, this.wheelieGraceTimer - dt);
+              }
+
+              // Subtle roll/wobble that intensifies as angle approaches highZoneWarning -> flipThreshold
+              const wobbleStart = WHEELIE_BALANCE.sweetSpotMax * 0.72;
+              const wobbleT =
+                this.wheelieAngle > wobbleStart
+                  ? Math.min(
+                      1,
+                      (this.wheelieAngle - wobbleStart) /
+                        Math.max(0.01, WHEELIE_BALANCE.flipThreshold - wobbleStart)
+                    )
+                  : 0;
+              this.wheelieWobbleRoll =
+                wobbleT > 0 ? Math.sin(this.wheelieOscPhase * 1.9) * (0.02 + wobbleT * 0.07) : 0;
+
+              this.wheelieWarningActive = this.wheelieAngle >= WHEELIE_BALANCE.highZoneWarning;
+              if (this.wheelieWarningActive) {
+                const dangerT = Math.max(
+                  0,
+                  Math.min(
+                    1,
+                    (this.wheelieAngle - WHEELIE_BALANCE.highZoneWarning) /
+                      Math.max(0.01, 1.0 - WHEELIE_BALANCE.highZoneWarning)
+                  )
+                );
+                this.wheelieMicroShake = 0.035 + dangerT * 0.11;
+
+                // One-shot crisp mobile haptic pulse on entering danger zone (cooldown ~0.35s)
+                if (!this.wheelieWasWarning && this.wheelieHapticCooldown <= 0) {
+                  this.wheelieHapticCooldown = 0.35;
+                  try {
+                    navigator.vibrate?.(12);
+                  } catch {
+                    // ignore unsupported or blocked haptics
+                  }
+                }
+
+                // Intensify tail-scrape sparks from fixed sparks(42) pool as angle approaches 1.0
+                this.wheelieSparkTimer -= dt;
+                if (this.wheelieSparkTimer <= 0) {
+                  this.wheelieSparkTimer = 0.075 - dangerT * 0.05;
+                  this.tmpVec
+                    .copy(this.playerRoot.position)
+                    .addScaledVector(curSample.tangent, -1.18)
+                    .addScaledVector(curSample.up, 0.08);
+                  this.emitSparks(this.tmpVec, dangerT > 0.55 ? 3 : 2, 3.6 + dangerT * 1.6);
+                }
+              } else {
+                this.wheelieMicroShake = 0;
+              }
+              this.wheelieWasWarning = this.wheelieWarningActive;
+            }
+          }
+        } else {
+          this.wheelieMicroShake = 0;
+          this.wheelieWobbleRoll = 0;
+          this.wheelieWasWarning = false;
+        }
+      }
+    }
+
     const prevLateral = this.pLateral;
     const baseSteerRate = this.pAirborne ? 6.5 : this.pDrifting ? 20.5 : 15.2;
-    const steerRate = baseSteerRate * handlingStatMult;
+    const wheelieLatMult =
+      WHEELIE_BALANCE.enabled && this.wheelieActive && !this.pAirborne
+        ? WHEELIE_BALANCE.lateralControlMultiplier
+        : 1.0;
+    const steerRate = baseSteerRate * handlingStatMult * wheelieLatMult;
     const curveGripDiv = riderCfg.specialPerk.kind === 'curveGrip' ? riderCfg.specialPerk.value : 1.0;
     const centrifugal = (-curSample.curvature * this.pSpeed * this.pSpeed * 0.017) / curveGripDiv;
-    const wobbleOsc = wobbleFrac > 0 && !this.pAirborne ? Math.sin(this.pWobbleTimer * 18.0) * wobbleFrac * this.pWobbleDir : 0;
-    const targetLatVel = inp.steer * steerRate * speedFactor + (this.pAirborne ? 0 : centrifugal) + wobbleOsc * 2.5;
+    const wheelieCurvePull =
+      WHEELIE_BALANCE.enabled && this.wheelieActive && !this.pAirborne
+        ? centrifugal * WHEELIE_BALANCE.curveLateralPullFactor
+        : 0;
+    const wobbleOsc =
+      wobbleFrac > 0 && !this.pAirborne
+        ? Math.sin(this.pWobbleTimer * polRamHit.wobbleOscFreq) * wobbleFrac * this.pWobbleDir
+        : 0;
+    const targetLatVel =
+      inp.steer * steerRate * speedFactor +
+      (this.pAirborne ? 0 : centrifugal + wheelieCurvePull) +
+      wobbleOsc * polRamHit.wobbleLatVelAmp;
     this.pLatVel += (targetLatVel - this.pLatVel) * Math.min(1, dt * (this.pDrifting ? 7.8 : 11.0));
     this.pLateral += this.pLatVel * dt;
 
     // Accentuated motorcycle + rider lean into steering and sweeping curves (visual-only)
     const steerLean = -inp.steer * (this.pDrifting ? 0.68 : 0.54) * Math.max(0.35, speedFactor);
     const curveLean = Math.max(-0.16, Math.min(0.16, -curSample.curvature * this.pSpeed * 0.42)) * speedFactor;
-    const wobbleLean = wobbleOsc * 0.24;
+    const wobbleLean = wobbleOsc * polRamHit.wobbleLeanAmp;
     const targetLean = Math.max(-0.74, Math.min(0.74, steerLean + curveLean + wobbleLean));
     this.pLean += (targetLean - this.pLean) * Math.min(1, dt * 12.0);
     const targetDrift = this.pDrifting ? -inp.steer * 0.30 : 0;
@@ -3553,6 +3870,9 @@ export class MotoFugaGame {
           this.pVy = Math.max(10.5, this.pSpeed * 0.26);
           this.pAirPitch = 0.30;
           this.pTurbo = Math.min(100, this.pTurbo + 25);
+          if (WHEELIE_BALANCE.enabled && this.wheelieActive) {
+            this.wheelieEnteredRamp = true;
+          }
           this.callbacks.onCallout('SALTO INSANO! +25% NITRO', 'cyan');
         }
       }
@@ -3568,19 +3888,36 @@ export class MotoFugaGame {
         this.pHeight = rampFloor;
         this.pAirborne = false;
         this.pVy = 0;
-        const pitchErr = Math.abs(this.pAirPitch - curSample.slopeAngle);
-        if (pitchErr < 0.26) {
-          this.pSpeed = Math.min(80 * speedStatMult, this.pSpeed + 11);
-          this.pTurbo = Math.min(100, this.pTurbo + 20);
-          this.pScore += 350;
-          this.audio.playPerfectLand();
-          this.callbacks.onCallout('POUSO PERFEITO! +VELOCIDADE', 'gold');
-          this.emitSparks(this.playerRoot.position, 10, 7);
-        } else {
-          this.pSpeed *= 0.86;
-          this.pShake = 0.45;
-          this.audio.playBounce();
-          this.callbacks.onCallout('POUSO DESALINHADO', 'warn');
+        let wheelieFailedLanding = false;
+        if (WHEELIE_BALANCE.enabled && this.wheelieActive) {
+          if (this.wheelieAngle > WHEELIE_BALANCE.airFlipPitchTolerance) {
+            this.triggerWheelieFail();
+            wheelieFailedLanding = true;
+          } else if (this.wheelieEnteredRamp) {
+            this.wheeliePendingNitro = Math.min(
+              WHEELIE_BALANCE.maxRewardPerWheelie,
+              this.wheeliePendingNitro + WHEELIE_BALANCE.airLandingStyleBonus
+            );
+            this.wheelieHoldTime = Math.max(this.wheelieHoldTime, WHEELIE_BALANCE.minHoldForRewardSec);
+            this.wheelieAirStyled = true;
+            this.wheelieEnteredRamp = false;
+          }
+        }
+        if (!wheelieFailedLanding) {
+          const pitchErr = Math.abs(this.pAirPitch - curSample.slopeAngle);
+          if (pitchErr < 0.26) {
+            this.pSpeed = Math.min(80 * speedStatMult, this.pSpeed + 11);
+            this.pTurbo = Math.min(100, this.pTurbo + 20);
+            this.pScore += 350;
+            this.audio.playPerfectLand();
+            this.callbacks.onCallout('POUSO PERFEITO! +VELOCIDADE', 'gold');
+            this.emitSparks(this.playerRoot.position, 10, 7);
+          } else {
+            this.pSpeed *= 0.86;
+            this.pShake = 0.45;
+            this.audio.playBounce();
+            this.callbacks.onCallout('POUSO DESALINHADO', 'warn');
+          }
         }
         this.pAirPitch = 0;
       }
@@ -3634,7 +3971,13 @@ export class MotoFugaGame {
 
         this.pScore += 75;
         this.pTurbo = Math.min(100, this.pTurbo + 4.5);
-        this.addWanted(pr.kind === 'barraca' ? 12 : pr.kind === 'guardasol' ? 10 : 8);
+        this.addWanted(
+          pr.kind === 'barraca'
+            ? RACE_PRESSURE_BALANCE.wantedGains.propBarraca
+            : pr.kind === 'guardasol'
+            ? RACE_PRESSURE_BALANCE.wantedGains.propGuardasol
+            : RACE_PRESSURE_BALANCE.wantedGains.propOther
+        );
         this.pShake = Math.max(this.pShake, 0.22);
         this.emitSparks(pr.mesh.position, 10, 8);
         if (this.pBounceCooldown <= 0) {
@@ -3681,6 +4024,13 @@ export class MotoFugaGame {
     // 7. Update Rival Racers (relative speed, archetype-driven overtaking/dodging, pickup/ramp seeking, nitro & ramp jumps, 3-tier smooth rubber-banding)
     const rightLanes = [0, 0, 0, 0];
     const leftLanes = [0, 0, 0];
+    const rbCfg = RIVALS_BALANCE.rubberBand;
+    const rPaceCfg = RIVALS_BALANCE.paceAndPhysics;
+    const rNitroCfg = RIVALS_BALANCE.nitro;
+    const rSteerCfg = RIVALS_BALANCE.steeringAndDodge;
+    const rFlareCfg = RIVALS_BALANCE.flareReaction;
+    const rSeekCfg = RIVALS_BALANCE.targetSeeking;
+    const rActCfg = RIVALS_BALANCE.pickupsRampsAndContact;
 
     for (let ri = 0; ri < this.rivals.length; ri++) {
       const r = this.rivals[ri];
@@ -3690,13 +4040,19 @@ export class MotoFugaGame {
       const rRoadHalfW = rSample.roadHalfWidth;
       const rMedianHalfW = rSample.medianHalfWidth;
       const rCarriageCenter = (rRoadHalfW + rMedianHalfW) * 0.5;
-      const minRivalLat = rMedianHalfW + 1.6;
-      const maxRivalLat = Math.max(minRivalLat + 1.0, rRoadHalfW - 1.6);
-      for (let li = 0; li < RIVAL_RIGHT_LANE_NORMS.length; li++) {
-        rightLanes[li] = Math.max(minRivalLat, Math.min(maxRivalLat, RIVAL_RIGHT_LANE_NORMS[li] * rRoadHalfW));
+      const minRivalLat = rMedianHalfW + rSteerCfg.medianEdgePad;
+      const maxRivalLat = Math.max(minRivalLat + 1.0, rRoadHalfW - rSteerCfg.roadOuterPad);
+      for (let li = 0; li < RIVALS_BALANCE.rightLaneNorms.length; li++) {
+        rightLanes[li] = Math.max(
+          minRivalLat,
+          Math.min(maxRivalLat, RIVALS_BALANCE.rightLaneNorms[li] * rRoadHalfW)
+        );
       }
-      for (let li = 0; li < RIVAL_LEFT_LANE_NORMS.length; li++) {
-        leftLanes[li] = Math.max(-maxRivalLat, Math.min(-minRivalLat, RIVAL_LEFT_LANE_NORMS[li] * rRoadHalfW));
+      for (let li = 0; li < RIVALS_BALANCE.leftLaneNorms.length; li++) {
+        leftLanes[li] = Math.max(
+          -maxRivalLat,
+          Math.min(-minRivalLat, RIVALS_BALANCE.leftLaneNorms[li] * rRoadHalfW)
+        );
       }
       const clampRivalToSide = (lat: number, oncoming: boolean, allowMedianCross: boolean): number => {
         if (allowMedianCross) {
@@ -3737,19 +4093,19 @@ export class MotoFugaGame {
         }
       }
 
-      const lookSample = this.track.sample(r.s + 24, this.tmpSample);
+      const lookSample = this.track.sample(r.s + rPaceCfg.curveLookahead, this.tmpSample);
       const absCurv = Math.abs(lookSample.curvature);
-      if (absCurv > 0.0022) {
-        r.recentCurveTimer = 1.6;
+      if (absCurv > rPaceCfg.recentCurveThreshold) {
+        r.recentCurveTimer = rPaceCfg.recentCurveDurationSec;
       }
 
       // 7a. Obstacle & rival scanning (archetype-tuned lookahead & oncoming awareness)
       // Note: ramps are rideable stunt targets, not obstacles; airborne rivals clear traffic beneath them
-      const baseLookDist = arch === 'tecnico' ? 74 : arch === 'constante' ? 60 : 50;
+      const baseLookDist = rSteerCfg.lookDist[arch];
       const dodgeLookDist =
         ch.specialPerk.kind === 'earlyDodge' ? baseLookDist * ch.specialPerk.value : baseLookDist;
-      const clearancePad = arch === 'tecnico' ? 1.45 : arch === 'constante' ? 1.25 : 1.05;
-      const airborneOverTraffic = r.airborne && r.height >= 1.2;
+      const clearancePad = rSteerCfg.clearancePad[arch];
+      const airborneOverTraffic = r.airborne && r.height >= rSteerCfg.airborneClearHeight;
 
       const rightBlocked = [false, false, false, false];
       const leftBlocked = [false, false, false];
@@ -3766,8 +4122,8 @@ export class MotoFugaGame {
       ) => {
         if (ignoreIfAirborne && airborneOverTraffic) return;
         const ahead = this.signedTrackDelta(obsS, rWrapped);
-        const effLook = oncomingTraffic ? lookDist + 26 : lookDist;
-        if (ahead > 1.2 && ahead < effLook) {
+        const effLook = oncomingTraffic ? lookDist + rSteerCfg.oncomingExtraLookDist : lookDist;
+        if (ahead > rSteerCfg.scanMinAhead && ahead < effLook) {
           if (Math.abs(r.lateral - obsLat) < halfW + clearancePad) {
             currentPathBlocked = true;
           }
@@ -3788,15 +4144,22 @@ export class MotoFugaGame {
       };
 
       for (const t of this.traffic) {
-        const effHalfW = t.isTruck ? t.halfWidth + 0.32 : 1.35;
-        const effLook = t.isTruck ? dodgeLookDist + 20 : dodgeLookDist;
+        const effHalfW = t.isTruck ? t.halfWidth + rSteerCfg.truckExtraHalfW : rSteerCfg.carHalfW;
+        const effLook = t.isTruck ? dodgeLookDist + rSteerCfg.truckExtraLookDist : dodgeLookDist;
         scanObstacle(t.s, t.lateral, effHalfW, effLook, t.speed < 0, !t.isTruck);
         // Subtle near-miss nitro bonus for rivals with nearMissNitro perk
         if (ch.specialPerk.kind === 'nearMissNitro' && r.height < t.height) {
           const dsT = Math.abs(this.signedTrackDelta(t.s, rWrapped));
           const dlT = Math.abs(r.lateral - t.lateral);
-          if (dsT < t.halfLength && dlT > t.halfWidth + 0.25 && dlT < t.nearMissHalfW + 0.25) {
-            r.nitro = Math.min(100, r.nitro + 6 * ch.nitroChargeMod * ch.specialPerk.value * dt);
+          if (
+            dsT < t.halfLength &&
+            dlT > t.halfWidth + rSteerCfg.nearMissMarginPad &&
+            dlT < t.nearMissHalfW + rSteerCfg.nearMissMarginPad
+          ) {
+            r.nitro = Math.min(
+              100,
+              r.nitro + rSteerCfg.nearMissNitroRate * ch.nitroChargeMod * ch.specialPerk.value * dt
+            );
           }
         }
       }
@@ -3804,9 +4167,16 @@ export class MotoFugaGame {
       let tollGuideLat: number | null = null;
       for (const plaza of this.track.tollPlazas) {
         const aheadPlaza = this.signedTrackDelta(plaza.s, rWrapped);
-        if (aheadPlaza > -plaza.halfLength - 2 && aheadPlaza < 120) {
+        if (aheadPlaza > -plaza.halfLength - 2 && aheadPlaza < rSteerCfg.tollScanAhead) {
           for (const island of plaza.islands) {
-            scanObstacle(plaza.s, island.centerLat, island.halfWidth + 0.4, 120, false, false);
+            scanObstacle(
+              plaza.s,
+              island.centerLat,
+              island.halfWidth + rSteerCfg.tollIslandHalfWPad,
+              rSteerCfg.tollScanAhead,
+              false,
+              false
+            );
           }
           const openList = r.oncoming ? plaza.openLanesLeft : plaza.openLanesRight;
           if (openList.length > 0) {
@@ -3824,15 +4194,22 @@ export class MotoFugaGame {
         }
       }
       for (const p of this.police) {
-        if (p.active) scanObstacle(this.track.wrapS(p.s), p.lateral, 1.5, dodgeLookDist, false, true);
+        if (p.active) scanObstacle(this.track.wrapS(p.s), p.lateral, rSteerCfg.policeHalfW, dodgeLookDist, false, true);
       }
       for (let rj = 0; rj < this.rivals.length; rj++) {
         if (ri === rj) continue;
         const other = this.rivals[rj];
         const diffS = other.s - r.s;
-        if (diffS > 0.8 && diffS < 28 && Math.abs(other.height - r.height) < 1.3) {
-          scanObstacle(this.track.wrapS(other.s), other.lateral, 1.35, 30);
-          if (Math.abs(other.lateral - r.lateral) < 2.2 && other.speed < r.speed + 2.0) {
+        if (
+          diffS > rSteerCfg.otherRivalScanMinS &&
+          diffS < rSteerCfg.otherRivalScanMaxS &&
+          Math.abs(other.height - r.height) < rSteerCfg.otherRivalHeightDiff
+        ) {
+          scanObstacle(this.track.wrapS(other.s), other.lateral, rSteerCfg.otherRivalHalfW, rSteerCfg.otherRivalScanLook);
+          if (
+            Math.abs(other.lateral - r.lateral) < rSteerCfg.slowerRivalLatTol &&
+            other.speed < r.speed + rSteerCfg.slowerRivalSpeedTol
+          ) {
             slowerRivalAhead = true;
           }
         }
@@ -3842,54 +4219,38 @@ export class MotoFugaGame {
         if (!fl.active) continue;
         const flWrappedS = this.track.wrapS(fl.targetS);
         const aheadFl = this.signedTrackDelta(flWrappedS, rWrapped);
-        if (aheadFl <= 1.0) continue;
+        if (aheadFl <= rFlareCfg.minAhead) continue;
         // Deterministic per-(rival, flare) reaction roll so rivals mostly dodge smoothly but occasionally react late
-        const reactRoll = Math.abs(Math.sin(flWrappedS * 0.137 + ri * 4.19));
-        const reactThreshold = arch === 'tecnico' ? 0.82 : arch === 'constante' ? 0.74 : 0.66;
-        const fullReactDist = arch === 'tecnico' ? 54 : arch === 'constante' ? 46 : 40;
-        const reactDist = reactRoll < reactThreshold ? fullReactDist : 18;
+        const reactRoll = Math.abs(Math.sin(flWrappedS * rFlareCfg.rollFreqS + ri * rFlareCfg.rollRivalStep));
+        const reactThreshold = rFlareCfg.reactChance[arch];
+        const fullReactDist = rFlareCfg.fullReactDist[arch];
+        const reactDist = reactRoll < reactThreshold ? fullReactDist : rFlareCfg.lateReactDist;
         if (aheadFl < reactDist) {
           if (fl.targetLat >= 0) {
             for (let li = 0; li < rightLanes.length; li++) {
-              if (Math.abs(rightLanes[li] - fl.targetLat) < 1.95) {
+              if (Math.abs(rightLanes[li] - fl.targetLat) < rFlareCfg.laneBlockDist) {
                 rightBlocked[li] = true;
               }
             }
           } else {
             for (let li = 0; li < leftLanes.length; li++) {
-              if (Math.abs(leftLanes[li] - fl.targetLat) < 1.95) {
+              if (Math.abs(leftLanes[li] - fl.targetLat) < rFlareCfg.laneBlockDist) {
                 leftBlocked[li] = true;
               }
             }
           }
-          if (Math.abs(r.lateral - fl.targetLat) < 2.25) {
+          if (Math.abs(r.lateral - fl.targetLat) < rFlareCfg.evadeThreatDist) {
             flareEvadeThreat = true;
           }
         }
       }
 
       // 7c. 3-tier smooth, discreet rubber-banding (0% near player; +5%..+12% far behind; -5%..-10% far ahead)
-      let targetRubberBand = 1.0;
-      if (gap > 55) {
-        if (gap < 80) {
-          targetRubberBand = 1.0 + 0.05 * ((gap - 55) / 25);
-        } else {
-          const t = Math.min(1, (gap - 80) / 120);
-          targetRubberBand = 1.05 + 0.07 * t;
-        }
-      } else if (gap < -75) {
-        const lead = -gap;
-        if (lead < 105) {
-          targetRubberBand = 1.0 - 0.05 * ((lead - 75) / 30);
-        } else {
-          const t = Math.min(1, (lead - 105) / 125);
-          targetRubberBand = 0.95 - 0.05 * t;
-        }
-      }
-      r.rubberBandMult += (targetRubberBand - r.rubberBandMult) * Math.min(1, dt * 1.4);
+      const targetRubberBand = getRivalTargetRubberBand(gap);
+      r.rubberBandMult += (targetRubberBand - r.rubberBandMult) * Math.min(1, dt * rbCfg.lerpRate);
 
       const baseCruiseSpeed = PLAYER_BASE_NORMAL_SPEED * ch.topSpeedMod;
-      const inFarAheadBand = gap < -75 || r.rubberBandMult < 0.995;
+      const inFarAheadBand = gap < rbCfg.farAheadGapThreshold || r.rubberBandMult < rbCfg.farAheadMultThreshold;
       r.inFarAheadBand = inFarAheadBand;
       const rivalLap = Math.floor(r.s / this.track.totalLength) + 1;
 
@@ -3897,63 +4258,63 @@ export class MotoFugaGame {
       if (r.turboActive) {
         r.turboTimer -= dt;
         // Cut off nitro if rival pushes deep into the "far ahead" band so they never disappear off the map
-        if (r.turboTimer <= 0 || gap < -88) {
+        if (r.turboTimer <= 0 || gap < rbCfg.nitroCutoffGap) {
           const wasBlue = r.nitroMode === 'blue';
           r.turboActive = false;
           r.nitroMode = 'none';
-          r.turboCooldown =
-            arch === 'agressivo'
-              ? wasBlue
-                ? 5.5
-                : 3.2
-              : arch === 'tecnico'
-              ? wasBlue
-                ? 6.5
-                : 4.5
-              : wasBlue
-              ? 7.2
-              : 5.2;
+          const archCooldown = rNitroCfg.cooldowns[arch];
+          r.turboCooldown = wasBlue ? archCooldown.blue : archCooldown.red;
         }
       } else {
         r.turboCooldown = Math.max(0, r.turboCooldown - dt);
-        let nitroGain = 1.8 * ch.nitroChargeMod;
-        if (ch.specialPerk.kind === 'driftNitro' && absCurv > 0.0018) {
+        let nitroGain = rNitroCfg.passiveChargeRate * ch.nitroChargeMod;
+        if (ch.specialPerk.kind === 'driftNitro' && absCurv > rNitroCfg.driftPerkMinCurv) {
           nitroGain *= ch.specialPerk.value;
         }
         r.nitro = Math.min(100, r.nitro + nitroGain * dt);
 
         // Never fire nitro while in the "far ahead" rubber-banding band, airborne, or blocked
-        if (r.turboCooldown <= 0 && !inFarAheadBand && !r.airborne && !currentPathBlocked && absCurv < 0.0026) {
+        if (
+          r.turboCooldown <= 0 &&
+          !inFarAheadBand &&
+          !r.airborne &&
+          !currentPathBlocked &&
+          absCurv < rNitroCfg.maxFireCurv
+        ) {
           let fireLevel: 0 | 1 | 2 = 0;
           if (arch === 'agressivo') {
             // Prioritizes quick 25% red bursts as soon as reaching 25%; fires blue if >50% gained rapidly via ramps/items
-            if (r.nitro > 50) fireLevel = 2;
-            else if (r.nitro >= 25) fireLevel = 1;
+            if (r.nitro > rNitroCfg.level2MinNitro) fireLevel = 2;
+            else if (r.nitro >= rNitroCfg.level1MinNitro) fireLevel = 1;
           } else if (arch === 'tecnico') {
             // Saves bar for Super Nitro blue (>50%) on speed recoveries or final lap (3/3); uses 25% only if far behind
             const needsRecovery =
-              (r.recentCurveTimer > 0 || r.recentDodgeTimer > 0) && r.speed < baseCruiseSpeed * 0.96;
+              (r.recentCurveTimer > 0 || r.recentDodgeTimer > 0) &&
+              r.speed < baseCruiseSpeed * rNitroCfg.tecnicoRecoverySpeedMult;
             const finalLapPush = rivalLap >= this.track.laps;
-            const farBehind = gap > 55;
-            if (r.nitro > 50 && (needsRecovery || finalLapPush || farBehind || r.nitro >= 92)) {
+            const farBehind = gap > rbCfg.behindStartGap;
+            if (
+              r.nitro > rNitroCfg.level2MinNitro &&
+              (needsRecovery || finalLapPush || farBehind || r.nitro >= rNitroCfg.tecnicoFullBarThreshold)
+            ) {
               fireLevel = 2;
-            } else if (r.nitro >= 25 && farBehind) {
+            } else if (r.nitro >= rNitroCfg.level1MinNitro && farBehind) {
               fireLevel = 1;
             }
           } else {
             // 'constante': regular 25% bursts at cadenced intervals; uses blue if exceeding 50% without spending
-            if (r.nitro > 50) fireLevel = 2;
-            else if (r.nitro >= 25) fireLevel = 1;
+            if (r.nitro > rNitroCfg.level2MinNitro) fireLevel = 2;
+            else if (r.nitro >= rNitroCfg.level1MinNitro) fireLevel = 1;
           }
 
           if (fireLevel === 1) {
             const before = r.nitro;
-            r.nitro = Math.max(0, r.nitro - 25);
+            r.nitro = Math.max(0, r.nitro - rNitroCfg.level1Cost);
             r.turboActive = true;
             r.nitroMode = 'red';
             // ~72% of player's short-tap duration (1.05s) and ~69% of impulse (6.5)
-            r.turboTimer = 0.76;
-            r.speed += 4.5;
+            r.turboTimer = rNitroCfg.level1DurationSec;
+            r.speed += rNitroCfg.level1SpeedImpulse;
             if (SHOW_RIVAL_NITRO_DEBUG) {
               console.log(
                 `[Rival Nitro] ${ch.name} (${arch}) N1 NITRO (-25%) | ${Math.round(before)}% -> ${Math.round(r.nitro)}% | ${r.turboTimer.toFixed(2)}s`
@@ -3965,8 +4326,10 @@ export class MotoFugaGame {
             r.turboActive = true;
             r.nitroMode = 'blue';
             // 70% of player's Super Nitro duration and ~70% of impulse (12.5)
-            r.turboTimer = 0.70 * (1.85 + (before / 100) * 1.45);
-            r.speed += 8.8;
+            r.turboTimer =
+              rNitroCfg.level2DurationScale *
+              (rNitroCfg.level2DurationBaseSec + (before / 100) * rNitroCfg.level2DurationPoolSec);
+            r.speed += rNitroCfg.level2SpeedImpulse;
             if (SHOW_RIVAL_NITRO_DEBUG) {
               console.log(
                 `[Rival Nitro] ${ch.name} (${arch}) N2 SUPER AZUL (${Math.round(before)}% -> 0%) | ${r.turboTimer.toFixed(2)}s`
@@ -3981,31 +4344,36 @@ export class MotoFugaGame {
       const perkTurboMult = ch.specialPerk.kind === 'turboBoost' ? ch.specialPerk.value : 1.0;
       const turboMult = r.turboActive
         ? r.nitroMode === 'blue'
-          ? 1.0 + 0.39 * perkTurboMult
-          : 1.0 + 0.21 * perkTurboMult
+          ? 1.0 + rPaceCfg.blueSpeedBonus * perkTurboMult
+          : 1.0 + rPaceCfg.redSpeedBonus * perkTurboMult
         : r.landingBoostTimer > 0
-        ? 1.08
+        ? rPaceCfg.landingBoostSpeedMult
         : 1.0;
       const effectivePaceMult =
         r.rubberBandMult > 1.0 ? Math.max(turboMult, r.rubberBandMult) : turboMult * r.rubberBandMult;
-      const slopeMult = r.airborne ? 1.0 : 1.0 - Math.sin(lookSample.slopeAngle) * 1.15;
+      const slopeMult = r.airborne ? 1.0 : 1.0 - Math.sin(lookSample.slopeAngle) * rPaceCfg.slopeMultWeight;
 
-      const archCurveFactor = arch === 'tecnico' ? 0.65 : arch === 'constante' ? 0.80 : 0.95;
-      let curveDragPct = (Math.min(0.08, absCurv * 2.8) * archCurveFactor) / ch.handlingMod;
+      const archCurveFactor = rPaceCfg.curveFactor[arch];
+      let curveDragPct =
+        (Math.min(rPaceCfg.curveDragCap, absCurv * rPaceCfg.curveDragSlope) * archCurveFactor) / ch.handlingMod;
       if (ch.specialPerk.kind === 'curveGrip') {
         curveDragPct /= ch.specialPerk.value;
       } else if (ch.specialPerk.kind === 'steadyPace') {
         curveDragPct *= ch.specialPerk.value;
       }
 
-      const mistakeMult = r.mistakeTimer > 0 ? 0.96 : 1.0;
-      const flareSlowMult = r.flareSlowTimer > 0 ? 0.80 : 1.0;
+      const mistakeMult = r.mistakeTimer > 0 ? rPaceCfg.mistakeSpeedMult : 1.0;
+      const flareSlowMult = r.flareSlowTimer > 0 ? rPaceCfg.flareSlowSpeedMult : 1.0;
       const targetSpeed =
         baseCruiseSpeed * effectivePaceMult * slopeMult * (1 - curveDragPct) * mistakeMult * flareSlowMult;
 
-      const accelBoost = r.turboActive ? (r.nitroMode === 'blue' ? 2.08 : 1.56) : 1.0;
+      const accelBoost = r.turboActive
+        ? r.nitroMode === 'blue'
+          ? rPaceCfg.accelBoostBlue
+          : rPaceCfg.accelBoostRed
+        : 1.0;
       const maxAccelRate = PLAYER_BASE_NORMAL_ACCEL * ch.accelMod * accelBoost;
-      const maxDecelRate = PLAYER_BASE_NORMAL_ACCEL * 1.25;
+      const maxDecelRate = PLAYER_BASE_NORMAL_ACCEL * rPaceCfg.decelMult;
       const speedDiff = targetSpeed - r.speed;
       const dv =
         speedDiff >= 0
@@ -4017,7 +4385,7 @@ export class MotoFugaGame {
       // 7e. Anti-single-file racing line, archetype target seeking (pickups & ramps), oncoming overtaking & obstacle dodging
       r.laneTimer -= dt;
       const inGapNow = this.track.isMedianGap(r.s);
-      const nearGap = inGapNow || this.track.isMedianGap(r.s + 12);
+      const nearGap = inGapNow || this.track.isMedianGap(r.s + rSteerCfg.nearGapLookahead);
       const rightBlockedCount = rightBlocked.filter(Boolean).length;
       const leftBlockedCount = leftBlocked.filter(Boolean).length;
 
@@ -4025,7 +4393,7 @@ export class MotoFugaGame {
         if (r.oncoming) {
           r.oncomingTimer -= dt;
           // Return to right carriageway at a median gap when timer ends or oncoming gets crowded
-          if (nearGap && (r.oncomingTimer <= 0 || leftBlockedCount >= 2)) {
+          if (nearGap && (r.oncomingTimer <= 0 || leftBlockedCount >= rSteerCfg.oncomingExitBlockedCount)) {
             r.oncoming = false;
           }
         } else if (nearGap && leftBlockedCount < leftLanes.length) {
@@ -4034,30 +4402,39 @@ export class MotoFugaGame {
             (arch === 'agressivo' &&
               (currentPathBlocked ||
                 slowerRivalAhead ||
-                rightBlockedCount >= 2 ||
-                (r.laneTimer <= 0 && leftBlockedCount === 0 && Math.random() < 0.35))) ||
+                rightBlockedCount >= rSteerCfg.agressivoOncomingBlockedCount ||
+                (r.laneTimer <= 0 &&
+                  leftBlockedCount === 0 &&
+                  Math.random() < rSteerCfg.agressivoOncomingRandomChance))) ||
             (arch === 'tecnico' && rightBlockedCount >= rightLanes.length) ||
             (arch === 'constante' && rightBlockedCount >= rightLanes.length && leftBlockedCount === 0);
 
           if (wantsOncoming) {
             r.oncoming = true;
-            r.oncomingTimer = arch === 'agressivo' ? 4.2 + Math.random() * 2.4 : 2.5;
+            r.oncomingTimer =
+              arch === 'agressivo'
+                ? rSteerCfg.agressivoOncomingTimerMinSec +
+                  Math.random() * rSteerCfg.agressivoOncomingTimerSpanSec
+                : rSteerCfg.otherOncomingTimerSec;
           }
         }
       }
 
       // Compute rival's personal preferred cruising lateral position (prevents single-file trains)
-      const swayAmp = arch === 'constante' ? 0.45 : arch === 'tecnico' ? 0.75 : 1.05;
-      const swayFreq = arch === 'constante' ? 0.35 : arch === 'tecnico' ? 0.48 : 0.62;
+      const swayAmp = rSteerCfg.swayAmp[arch];
+      const swayFreq = rSteerCfg.swayFreq[arch];
       const subtleVariation = Math.sin(this.pRaceTime * swayFreq + r.linePhase) * swayAmp;
       const apexBias =
-        Math.max(-2.1, Math.min(2.1, lookSample.curvature * 520)) *
-        (arch === 'tecnico' ? 1.15 : arch === 'constante' ? 0.65 : 0.9);
+        Math.max(-rSteerCfg.apexClamp, Math.min(rSteerCfg.apexClamp, lookSample.curvature * rSteerCfg.apexCurvScale)) *
+        rSteerCfg.apexMult[arch];
 
       const carriageSpan = Math.max(4, rRoadHalfW - rMedianHalfW);
       const prefLat = r.oncoming
-        ? -rCarriageCenter + ch.preferredLaneOffset * (carriageSpan * 0.2375) + subtleVariation
-        : rCarriageCenter + ch.preferredLaneOffset * (carriageSpan * 0.3) + subtleVariation + apexBias;
+        ? -rCarriageCenter + ch.preferredLaneOffset * (carriageSpan * rSteerCfg.preferredSpanOncoming) + subtleVariation
+        : rCarriageCenter +
+          ch.preferredLaneOffset * (carriageSpan * rSteerCfg.preferredSpanNormal) +
+          subtleVariation +
+          apexBias;
       const clampedPrefLat = clampRivalToSide(prefLat, r.oncoming, false);
 
       const activeLanes = r.oncoming ? leftLanes : rightLanes;
@@ -4069,9 +4446,11 @@ export class MotoFugaGame {
         for (let li = 0; li < activeLanes.length; li++) {
           const lane = activeLanes[li];
           const score =
-            (activeBlocked[li] ? -120 : 12) -
-            Math.abs(lane - clampedPrefLat) * (preferCloseToCurrent ? 0.55 : 1.0) -
-            Math.abs(lane - r.lateral) * (preferCloseToCurrent ? 0.65 : 0.25);
+            (activeBlocked[li] ? rSteerCfg.laneScoreBlocked : rSteerCfg.laneScoreOpen) -
+            Math.abs(lane - clampedPrefLat) *
+              (preferCloseToCurrent ? rSteerCfg.laneScorePrefWeightClose : rSteerCfg.laneScorePrefWeightNormal) -
+            Math.abs(lane - r.lateral) *
+              (preferCloseToCurrent ? rSteerCfg.laneScoreCurrWeightClose : rSteerCfg.laneScoreCurrWeightNormal);
           if (score > bestScore) {
             bestScore = score;
             bestLane = lane;
@@ -4080,8 +4459,8 @@ export class MotoFugaGame {
         return bestLane;
       };
 
-      const maxLatVel = 6.2 * ch.laneChangeRate * ch.handlingMod;
-      const latGain = 2.8 * ch.laneChangeRate;
+      const maxLatVel = rSteerCfg.maxLatVelBase * ch.laneChangeRate * ch.handlingMod;
+      const latGain = rSteerCfg.latGainBase * ch.laneChangeRate;
 
       // Safe corridor check for seeking pickups or ramps without robotic snapping or traffic crashes
       const isPathClearToTarget = (aheadDist: number, targetLat: number, corridorPad: number): boolean => {
@@ -4090,18 +4469,24 @@ export class MotoFugaGame {
 
         for (const t of this.traffic) {
           const obsAhead = this.signedTrackDelta(t.s, rWrapped);
-          const extra = t.speed < 0 ? 24 : 12;
+          const extra =
+            t.speed < 0 ? rSeekCfg.corridorTrafficExtraOncoming : rSeekCfg.corridorTrafficExtraSame;
           if (obsAhead > -1.0 && obsAhead < aheadDist + extra) {
-            const inCorridor = t.lateral >= minSpan - (1.35 + corridorPad) && t.lateral <= maxSpan + (1.35 + corridorPad);
-            const blocksDest = Math.abs(t.lateral - targetLat) < 1.35 + corridorPad;
+            const inCorridor =
+              t.lateral >= minSpan - (rSteerCfg.carHalfW + corridorPad) &&
+              t.lateral <= maxSpan + (rSteerCfg.carHalfW + corridorPad);
+            const blocksDest = Math.abs(t.lateral - targetLat) < rSteerCfg.carHalfW + corridorPad;
             if (inCorridor || blocksDest) return false;
           }
         }
         for (const p of this.police) {
           if (!p.active) continue;
           const obsAhead = this.signedTrackDelta(this.track.wrapS(p.s), rWrapped);
-          if (obsAhead > -1.0 && obsAhead < aheadDist + 14) {
-            if (p.lateral >= minSpan - (1.5 + corridorPad) && p.lateral <= maxSpan + (1.5 + corridorPad)) {
+          if (obsAhead > -1.0 && obsAhead < aheadDist + rSeekCfg.corridorPoliceExtra) {
+            if (
+              p.lateral >= minSpan - (rSteerCfg.policeHalfW + corridorPad) &&
+              p.lateral <= maxSpan + (rSteerCfg.policeHalfW + corridorPad)
+            ) {
               return false;
             }
           }
@@ -4110,14 +4495,22 @@ export class MotoFugaGame {
           if (ri === rj) continue;
           const other = this.rivals[rj];
           const diffS = other.s - r.s;
-          if (diffS > 0.5 && diffS < Math.min(aheadDist + 6, 32) && Math.abs(other.height - r.height) < 1.2) {
-            if (Math.abs(other.lateral - targetLat) < 1.55) return false;
+          if (
+            diffS > 0.5 &&
+            diffS < Math.min(aheadDist + rSeekCfg.corridorRivalExtra, rSeekCfg.corridorRivalMax) &&
+            Math.abs(other.height - r.height) < rSteerCfg.airborneClearHeight
+          ) {
+            if (Math.abs(other.lateral - targetLat) < rSeekCfg.corridorRivalLatTol) return false;
           }
         }
         for (const fl of this.flares) {
           if (!fl.active) continue;
           const obsAhead = this.signedTrackDelta(this.track.wrapS(fl.targetS), rWrapped);
-          if (obsAhead > 0 && obsAhead < aheadDist + 8 && Math.abs(fl.targetLat - targetLat) < 1.9) {
+          if (
+            obsAhead > 0 &&
+            obsAhead < aheadDist + rSeekCfg.corridorFlareExtra &&
+            Math.abs(fl.targetLat - targetLat) < rSeekCfg.corridorFlareLatTol
+          ) {
             return false;
           }
         }
@@ -4129,7 +4522,10 @@ export class MotoFugaGame {
       if (!r.airborne) {
         for (const rm of this.track.ramps) {
           const dsRm = this.signedTrackDelta(rWrapped, rm.s);
-          if (Math.abs(dsRm) <= rm.length * 0.55 && Math.abs(r.lateral - rm.lateral) <= rm.width * 0.55) {
+          if (
+            Math.abs(dsRm) <= rm.length * rSeekCfg.onRampMarginMult &&
+            Math.abs(r.lateral - rm.lateral) <= rm.width * rSeekCfg.onRampMarginMult
+          ) {
             onRampLat = rm.lateral;
             break;
           }
@@ -4141,27 +4537,30 @@ export class MotoFugaGame {
       let desiredTargetKind: 'none' | 'pickup' | 'ramp' = 'none';
 
       if (!r.airborne && !currentPathBlocked && !slowerRivalAhead && onRampLat === null) {
-        const targetLookDist = arch === 'agressivo' ? 86 : arch === 'tecnico' ? 74 : 60;
-        const maxDevFromCurrent = arch === 'agressivo' ? 6.8 : arch === 'tecnico' ? 4.8 : 3.0;
-        const maxDevFromPref = arch === 'agressivo' ? 7.6 : arch === 'tecnico' ? 5.2 : 3.4;
-        const corridorPad = arch === 'tecnico' ? 1.95 : arch === 'constante' ? 1.65 : 1.25;
+        const targetLookDist = rSeekCfg.lookDist[arch];
+        const maxDevFromCurrent = rSeekCfg.maxDevFromCurrent[arch];
+        const maxDevFromPref = rSeekCfg.maxDevFromPref[arch];
+        const corridorPad = rSeekCfg.corridorPad[arch];
         let bestTargetScore = 0;
 
         // 1. Scan stunt ramps ahead (on right carriageway)
-        if (!r.oncoming && (arch !== 'tecnico' || absCurv < 0.0024)) {
+        if (!r.oncoming && (arch !== 'tecnico' || absCurv < rSeekCfg.ramp.tecnicoMaxCurv)) {
           for (const rm of this.track.ramps) {
             const ahead = this.signedTrackDelta(rm.s, rWrapped);
-            if (ahead < 8 || ahead > targetLookDist + 14) continue;
+            if (ahead < rSeekCfg.ramp.minAhead || ahead > targetLookDist + rSeekCfg.ramp.extraLookDist) continue;
             const devCurr = Math.abs(rm.lateral - r.lateral);
             const devPref = Math.abs(rm.lateral - clampedPrefLat);
             if (devCurr > maxDevFromCurrent || devPref > maxDevFromPref) continue;
 
-            const timeToReach = Math.max(0.18, ahead / Math.max(20, r.speed));
-            if (devCurr > maxLatVel * timeToReach * 0.72) continue;
+            const timeToReach = Math.max(rSeekCfg.ramp.minTimeToReachSec, ahead / Math.max(20, r.speed));
+            if (devCurr > maxLatVel * timeToReach * rSeekCfg.reachLatMargin) continue;
             if (!isPathClearToTarget(ahead, rm.lateral, corridorPad)) continue;
 
-            const rampBase = arch === 'agressivo' ? 1.6 : arch === 'tecnico' ? 1.0 : 0.78;
-            const score = rampBase * (1 - devCurr / (maxDevFromCurrent + 2.5)) * (1 - ahead / (targetLookDist + 35));
+            const rampBase = rSeekCfg.ramp.baseScore[arch];
+            const score =
+              rampBase *
+              (1 - devCurr / (maxDevFromCurrent + rSeekCfg.ramp.scoreDevPad)) *
+              (1 - ahead / (targetLookDist + rSeekCfg.ramp.scoreAheadPad));
             if (score > bestTargetScore) {
               bestTargetScore = score;
               desiredTargetLat = rm.lateral;
@@ -4171,8 +4570,8 @@ export class MotoFugaGame {
         }
 
         // 2. Scan active nitro pickups ahead (within rival's carriageway bounds)
-        const needsNitro = r.nitro < 92;
-        if (needsNitro && (arch !== 'tecnico' || absCurv < 0.003)) {
+        const needsNitro = r.nitro < rSeekCfg.pickup.maxNitroToSeek;
+        if (needsNitro && (arch !== 'tecnico' || absCurv < rSeekCfg.pickup.tecnicoMaxCurv)) {
           for (const pk of this.pickups) {
             if (!pk.active || r.pickupCooldowns.has(pk.id)) continue;
             const sameSide = r.oncoming
@@ -4181,18 +4580,24 @@ export class MotoFugaGame {
             if (!sameSide) continue;
 
             const ahead = this.signedTrackDelta(pk.s, rWrapped);
-            if (ahead < 6 || ahead > targetLookDist) continue;
+            if (ahead < rSeekCfg.pickup.minAhead || ahead > targetLookDist) continue;
             const devCurr = Math.abs(pk.lateral - r.lateral);
             const devPref = Math.abs(pk.lateral - clampedPrefLat);
             if (devCurr > maxDevFromCurrent || devPref > maxDevFromPref) continue;
 
-            const timeToReach = Math.max(0.15, ahead / Math.max(20, r.speed));
-            if (devCurr > maxLatVel * timeToReach * 0.72) continue;
+            const timeToReach = Math.max(rSeekCfg.pickup.minTimeToReachSec, ahead / Math.max(20, r.speed));
+            if (devCurr > maxLatVel * timeToReach * rSeekCfg.reachLatMargin) continue;
             if (!isPathClearToTarget(ahead, pk.lateral, corridorPad)) continue;
 
-            const nitroNeedMult = r.nitro < 55 ? 1.25 : 0.92;
-            const pickupBase = (arch === 'agressivo' ? 1.38 : arch === 'tecnico' ? 1.1 : 0.88) * nitroNeedMult;
-            const score = pickupBase * (1 - devCurr / (maxDevFromCurrent + 2.0)) * (1 - ahead / (targetLookDist + 25));
+            const nitroNeedMult =
+              r.nitro < rSeekCfg.pickup.lowNitroThreshold
+                ? rSeekCfg.pickup.lowNitroMult
+                : rSeekCfg.pickup.highNitroMult;
+            const pickupBase = rSeekCfg.pickup.baseScore[arch] * nitroNeedMult;
+            const score =
+              pickupBase *
+              (1 - devCurr / (maxDevFromCurrent + rSeekCfg.pickup.scoreDevPad)) *
+              (1 - ahead / (targetLookDist + rSeekCfg.pickup.scoreAheadPad));
             if (score > bestTargetScore) {
               bestTargetScore = score;
               desiredTargetLat = pk.lateral;
@@ -4216,38 +4621,38 @@ export class MotoFugaGame {
         r.seekingTarget = 'ramp';
       } else if (currentPathBlocked || slowerRivalAhead) {
         r.targetLateral = pickBestLane(true);
-        r.laneTimer = arch === 'tecnico' ? 0.45 : 0.6;
-        r.recentDodgeTimer = 2.0;
+        r.laneTimer = arch === 'tecnico' ? rSteerCfg.dodgeLaneTimerTecnicoSec : rSteerCfg.dodgeLaneTimerOtherSec;
+        r.recentDodgeTimer = rSteerCfg.recentDodgeDurationSec;
         // Archetype mistake sensitivity: tecnico almost never slips, agressivo may slightly scrub speed on late dodges
         if (currentPathBlocked && r.mistakeTimer <= 0) {
-          const mistakeProb = arch === 'tecnico' ? 0.004 : arch === 'constante' ? 0.012 : 0.025;
+          const mistakeProb = rSteerCfg.mistakeProb[arch];
           if (Math.random() < mistakeProb) {
-            r.mistakeTimer = 0.45;
+            r.mistakeTimer = rSteerCfg.mistakeDurationSec;
           }
         }
       } else if (flareEvadeThreat) {
         const evadeLane = pickBestLane(true);
-        r.targetLateral += (evadeLane - r.targetLateral) * Math.min(1, dt * 6.5);
-        r.laneTimer = Math.max(r.laneTimer, 0.45);
+        r.targetLateral += (evadeLane - r.targetLateral) * Math.min(1, dt * rFlareCfg.evadeLerpRate);
+        r.laneTimer = Math.max(r.laneTimer, rFlareCfg.evadeMinLaneTimerSec);
       } else if (desiredTargetLat !== null) {
         r.targetLateral = desiredTargetLat;
       } else if (
         !r.oncoming &&
-        gap < -2 &&
-        gap > -16 &&
-        Math.abs(this.pLateral - r.lateral) < 2.2 &&
+        gap < rSteerCfg.yieldGapMax &&
+        gap > rSteerCfg.yieldGapMin &&
+        Math.abs(this.pLateral - r.lateral) < rSteerCfg.yieldLatThreshold &&
         this.pLateral > minRivalLat &&
         this.pLateral < maxRivalLat
       ) {
         // Give the player clean racing room instead of aggressively cutting across their nose
         const yieldDir = r.lateral >= this.pLateral ? 1 : -1;
-        r.targetLateral = clampRivalToSide(r.lateral + yieldDir * 2.2, false, false);
-        r.laneTimer = 0.55;
+        r.targetLateral = clampRivalToSide(r.lateral + yieldDir * rSteerCfg.yieldOffset, false, false);
+        r.laneTimer = rSteerCfg.yieldLaneTimerSec;
       } else if (r.laneTimer <= 0) {
-        r.laneTimer = (arch === 'constante' ? 1.45 : arch === 'tecnico' ? 1.05 : 0.85) + Math.random() * 0.7;
+        r.laneTimer = rSteerCfg.cruiseLaneTimerBase[arch] + Math.random() * rSteerCfg.cruiseLaneTimerSpanSec;
         // Seek preferredLaneOffset with subtle racing-line variation (never collapses into single file)
         const targetBlocked = activeLanes.some(
-          (lane, li) => activeBlocked[li] && Math.abs(lane - clampedPrefLat) < 1.8
+          (lane, li) => activeBlocked[li] && Math.abs(lane - clampedPrefLat) < rSteerCfg.prefBlockedTol
         );
         r.targetLateral = targetBlocked ? pickBestLane(false) : clampedPrefLat;
       }
@@ -4255,7 +4660,7 @@ export class MotoFugaGame {
       r.targetLateral = clampRivalToSide(r.targetLateral, r.oncoming, false);
 
       const dLat = r.targetLateral - r.lateral;
-      const effMaxLatVel = r.airborne ? maxLatVel * 0.15 : maxLatVel;
+      const effMaxLatVel = r.airborne ? maxLatVel * rSteerCfg.airborneLatVelMult : maxLatVel;
       const latVel = Math.max(-effMaxLatVel, Math.min(effMaxLatVel, dLat * latGain));
 
       const crossingAllowed =
@@ -4270,17 +4675,30 @@ export class MotoFugaGame {
         r.lateral = r.oncoming ? -minRivalLat : minRivalLat;
       }
 
-      const targetLean = r.airborne ? 0 : Math.max(-0.56, Math.min(0.56, -latVel * 0.072));
-      r.lean += (targetLean - r.lean) * Math.min(1, dt * 10);
+      const targetLean = r.airborne
+        ? 0
+        : Math.max(-rSteerCfg.leanMax, Math.min(rSteerCfg.leanMax, -latVel * rSteerCfg.leanVelScale));
+      r.lean += (targetLean - r.lean) * Math.min(1, dt * rSteerCfg.leanLerp);
 
       // 7f. Rival Continuous Sweep Pickup Collection (+25% independent) & Semi-Truck Ramp Elevation/Jump (+25%)
       for (const pk of this.pickups) {
-        if (!pk.active || r.pickupCooldowns.has(pk.id) || r.height >= 2.2) continue;
-        if (this.sweepTrackBox(prevS, r.s, prevLat, r.lateral, pk.s, pk.lateral, 2.8, 2.0)) {
-          r.pickupCooldowns.set(pk.id, 2.5);
-          r.nitro = Math.min(100, r.nitro + 25);
-          r.boostVisualTimer = Math.max(r.boostVisualTimer, 0.38);
-          pk.pulseTimer = 0.42;
+        if (!pk.active || r.pickupCooldowns.has(pk.id) || r.height >= rActCfg.pickupMaxHeight) continue;
+        if (
+          this.sweepTrackBox(
+            prevS,
+            r.s,
+            prevLat,
+            r.lateral,
+            pk.s,
+            pk.lateral,
+            rActCfg.pickupSweepHalfS,
+            rActCfg.pickupSweepHalfLat
+          )
+        ) {
+          r.pickupCooldowns.set(pk.id, rActCfg.pickupCooldownSec);
+          r.nitro = Math.min(100, r.nitro + rActCfg.pickupNitroGain);
+          r.boostVisualTimer = Math.max(r.boostVisualTimer, rActCfg.pickupBoostVisualSec);
+          pk.pulseTimer = rActCfg.pickupPulseTimerSec;
           this.emitEnergyParticles(pk.mesh.position, 8, 'cyan', 5.5);
           if (SHOW_RIVAL_NITRO_DEBUG) {
             console.log(
@@ -4297,28 +4715,40 @@ export class MotoFugaGame {
         const rm = this.track.ramps[rmIdx];
         const dsRm = this.signedTrackDelta(rWrappedAfter, rm.s);
         let launched = false;
-        if (Math.abs(dsRm) <= rm.length * 0.52 && Math.abs(r.lateral - rm.lateral) <= rm.width * 0.52) {
+        if (
+          Math.abs(dsRm) <= rm.length * rActCfg.rampDeckMarginMult &&
+          Math.abs(r.lateral - rm.lateral) <= rm.width * rActCfg.rampDeckMarginMult
+        ) {
           const u = Math.max(0, Math.min(1, (dsRm + rm.length * 0.5) / rm.length));
           rivalRampFloor = Math.max(rivalRampFloor, u * rm.height);
           rampSlopePitch = Math.atan2(rm.height, rm.length);
-          if (u > 0.80) launched = true;
+          if (u > rActCfg.rampLaunchU) launched = true;
         }
         // Continuous sweep against ramp launch lip so high-speed rivals never tunnel past the ramp trigger
-        if (!launched && !r.airborne && r.speed > 20) {
-          const launchS = this.track.wrapS(rm.s + rm.length * 0.36);
+        if (!launched && !r.airborne && r.speed > rActCfg.rampLaunchMinSpeed) {
+          const launchS = this.track.wrapS(rm.s + rm.length * rActCfg.rampSweepLaunchOffsetMult);
           if (
-            this.sweepTrackBox(prevS, r.s, prevLat, r.lateral, launchS, rm.lateral, rm.length * 0.22, rm.width * 0.55)
+            this.sweepTrackBox(
+              prevS,
+              r.s,
+              prevLat,
+              r.lateral,
+              launchS,
+              rm.lateral,
+              rm.length * rActCfg.rampSweepLaunchHalfLMult,
+              rm.width * rActCfg.rampSweepLaunchHalfWMult
+            )
           ) {
             launched = true;
           }
         }
-        if (launched && !r.airborne && r.speed > 20 && !r.rampCooldowns.has(rmIdx)) {
-          r.rampCooldowns.set(rmIdx, 3.5);
+        if (launched && !r.airborne && r.speed > rActCfg.rampLaunchMinSpeed && !r.rampCooldowns.has(rmIdx)) {
+          r.rampCooldowns.set(rmIdx, rActCfg.rampCooldownSec);
           r.airborne = true;
-          r.vy = Math.max(10.0, r.speed * 0.25);
-          r.airPitch = 0.28;
-          r.nitro = Math.min(100, r.nitro + 25);
-          r.boostVisualTimer = Math.max(r.boostVisualTimer, 0.55);
+          r.vy = Math.max(rActCfg.rampLaunchVyMin, r.speed * rActCfg.rampLaunchVySpeedMult);
+          r.airPitch = rActCfg.rampLaunchAirPitch;
+          r.nitro = Math.min(100, r.nitro + rActCfg.rampNitroGain);
+          r.boostVisualTimer = Math.max(r.boostVisualTimer, rActCfg.rampBoostVisualSec);
           this.emitEnergyParticles(r.mesh.position, 8, 'cyan', 5.5);
           if (SHOW_RIVAL_NITRO_DEBUG) {
             console.log(
@@ -4329,10 +4759,13 @@ export class MotoFugaGame {
       }
 
       if (r.airborne) {
-        r.vy -= 22.0 * dt;
+        r.vy -= rActCfg.gravity * dt;
         r.height += r.vy * dt;
-        const targetAirPitch = Math.max(-0.22, Math.min(0.32, r.vy * 0.028));
-        r.airPitch += (targetAirPitch - r.airPitch) * Math.min(1, dt * 6);
+        const targetAirPitch = Math.max(
+          rActCfg.airPitchMin,
+          Math.min(rActCfg.airPitchMax, r.vy * rActCfg.airPitchVyMult)
+        );
+        r.airPitch += (targetAirPitch - r.airPitch) * Math.min(1, dt * rActCfg.airPitchLerp);
 
         if (r.height <= rivalRampFloor) {
           r.height = rivalRampFloor;
@@ -4341,29 +4774,32 @@ export class MotoFugaGame {
           r.airPitch = 0;
           // Slight landing boost (~65% of player's perfect landing impulse), held if far ahead
           if (!inFarAheadBand) {
-            r.speed = Math.min(baseCruiseSpeed * 1.2, r.speed + 7.0);
-            r.landingBoostTimer = 0.85;
+            r.speed = Math.min(
+              baseCruiseSpeed * rActCfg.landingSpeedCapMult,
+              r.speed + rActCfg.landingSpeedBonus
+            );
+            r.landingBoostTimer = rActCfg.landingBoostDurationSec;
           }
-          r.boostVisualTimer = Math.max(r.boostVisualTimer, 0.85);
+          r.boostVisualTimer = Math.max(r.boostVisualTimer, rActCfg.landingBoostDurationSec);
           this.emitSparks(r.mesh.position, 6, 5);
         }
       } else {
-        r.height += (rivalRampFloor - r.height) * Math.min(1, dt * 18);
-        r.airPitch += (rampSlopePitch - r.airPitch) * Math.min(1, dt * 12);
+        r.height += (rivalRampFloor - r.height) * Math.min(1, dt * rActCfg.groundHeightLerp);
+        r.airPitch += (rampSlopePitch - r.airPitch) * Math.min(1, dt * rActCfg.groundPitchLerp);
       }
 
       // Gentle rival-to-rival lateral separation if two ever get close side-by-side on the same carriageway
       for (let rj = ri + 1; rj < this.rivals.length; rj++) {
         const other = this.rivals[rj];
         if (
-          Math.abs(r.s - other.s) < 3.8 &&
-          Math.abs(r.lateral - other.lateral) < 2.0 &&
-          Math.abs(r.height - other.height) < 1.2
+          Math.abs(r.s - other.s) < rActCfg.rivalSepDistS &&
+          Math.abs(r.lateral - other.lateral) < rActCfg.rivalSepDistLat &&
+          Math.abs(r.height - other.height) < rActCfg.rivalSepDistHeight
         ) {
           const sep = r.lateral >= other.lateral ? 1 : -1;
-          r.lateral = clampRivalToSide(r.lateral + sep * 2.4 * dt, r.oncoming, inGapNow);
+          r.lateral = clampRivalToSide(r.lateral + sep * rActCfg.rivalSepSpeed * dt, r.oncoming, inGapNow);
           other.lateral = clampRivalToSide(
-            other.lateral - sep * 2.4 * dt,
+            other.lateral - sep * rActCfg.rivalSepSpeed * dt,
             other.oncoming,
             this.track.isMedianGap(other.s)
           );
@@ -4374,18 +4810,22 @@ export class MotoFugaGame {
       // Player vs Rival light elastic bounce (cleaner, less punishing contact)
       const ds = this.pS - r.s;
       const dl = this.pLateral - r.lateral;
-      if (Math.abs(ds) < 2.25 && Math.abs(dl) < 1.2 && Math.abs(this.pHeight - r.height) < 1.2) {
+      if (
+        Math.abs(ds) < rActCfg.playerBounceDistS &&
+        Math.abs(dl) < rActCfg.playerBounceDistLat &&
+        Math.abs(this.pHeight - r.height) < rActCfg.playerBounceDistHeight
+      ) {
         const pushDir = dl >= 0 ? 1 : -1;
-        const archPush = arch === 'agressivo' ? 1.5 : arch === 'tecnico' ? 0.9 : 1.1;
-        this.pLatVel = pushDir * (5.2 + archPush);
-        this.pLateral += pushDir * 0.42;
-        r.lateral = clampRivalToSide(r.lateral - pushDir * 0.48, r.oncoming, inGapNow);
-        this.pSpeed *= 0.98;
-        this.pShake = 0.22;
+        const archPush = rActCfg.playerBounceArchPush[arch];
+        this.pLatVel = pushDir * (rActCfg.playerBouncePushBase + archPush);
+        this.pLateral += pushDir * rActCfg.playerBouncePlayerLat;
+        r.lateral = clampRivalToSide(r.lateral - pushDir * rActCfg.playerBounceRivalLat, r.oncoming, inGapNow);
+        this.pSpeed *= rActCfg.playerBouncePlayerSpeedMult;
+        this.pShake = rActCfg.playerBounceShake;
         this.emitSparks(this.playerRoot.position, 6, 5);
         if (this.pBounceCooldown <= 0) {
           this.audio.playBounce();
-          this.pBounceCooldown = 0.28;
+          this.pBounceCooldown = rActCfg.playerBounceCooldownSec;
         }
       }
 
@@ -4463,16 +4903,17 @@ export class MotoFugaGame {
 
       if (this.pHeight < t.height && this.pInvuln <= 0) {
         if (absDs < t.halfLength && absDl < t.halfWidth) {
-          this.addWanted(22);
+          this.addWanted(RACE_PRESSURE_BALANCE.wantedGains.trafficDirectCrash);
           this.triggerDirectCrash();
         } else if (absDs < t.grazeHalfL && absDl < t.grazeHalfW) {
+          this.cancelWheelieOnExternalImpact();
           const push = dl >= 0 ? 1 : -1;
           this.pLateral += push * 0.7;
           this.pLatVel = push * 8.0;
           this.pSpeed *= 0.72;
           this.pShake = 0.55;
           this.pInvuln = 0.45;
-          this.addWanted(14);
+          this.addWanted(RACE_PRESSURE_BALANCE.wantedGains.trafficGraze);
           this.audio.playGraze();
           this.emitSparks(this.playerRoot.position, 10, 7);
           this.callbacks.onCallout('RASPÃO NO TRÂNSITO! +PROCURADO', 'warn');
@@ -4513,6 +4954,7 @@ export class MotoFugaGame {
             break;
           } else if (absDl < island.halfWidth + 0.62) {
             // Forgiving side scrape off concrete island edge
+            this.cancelWheelieOnExternalImpact();
             const push = dl >= 0 ? 1 : -1;
             this.pLateral = island.centerLat + push * (island.halfWidth + 0.68);
             this.pLatVel = push * 7.2;
@@ -4536,53 +4978,51 @@ export class MotoFugaGame {
     if (this.pWantedDecayDelay > 0) {
       this.pWantedDecayDelay = Math.max(0, this.pWantedDecayDelay - dt);
     } else if (this.pWanted > 0) {
-      const wantedDecayMult = 1.0 - 0.30 * raceProgressNorm;
-      this.pWanted = Math.max(0, this.pWanted - 0.85 * wantedDecayMult * dt);
-      if (this.pWanted < WANTED_MIN_CHASE) {
+      const wantedDecayMult = 1.0 - RACE_PRESSURE_BALANCE.decayProgressReduction * raceProgressNorm;
+      this.pWanted = Math.max(
+        0,
+        this.pWanted - RACE_PRESSURE_BALANCE.decayRatePerSec * wantedDecayMult * dt
+      );
+      if (this.pWanted < RACE_PRESSURE_BALANCE.wantedMinChase) {
         this.pWanted = 0;
       }
     }
 
-    const wantedNorm = Math.max(0, Math.min(1, this.pWanted / 100));
-    const policeAggression = Math.max(0, Math.min(1, wantedNorm * 0.78 + raceProgressNorm * 0.22));
-    const policeBand: 1 | 2 | 3 = policeAggression >= 0.65 ? 3 : policeAggression >= 0.30 ? 2 : 1;
-    const bandFrac =
-      policeBand === 3
-        ? Math.min(1, (policeAggression - 0.65) / 0.35)
-        : policeBand === 2
-        ? Math.min(1, (policeAggression - 0.30) / 0.35)
-        : Math.min(1, policeAggression / 0.30);
+    const wantedNorm = getWantedNorm(this.pWanted);
+    const policeAggression = getPoliceAggression(wantedNorm, raceProgressNorm);
+    const policeBand = getPoliceBand(policeAggression);
+    const bandFrac = getPoliceBandFraction(policeAggression, policeBand);
+    const bandCfg = getPoliceBandConfig(policeBand);
 
-    const aggressiveness = 0.22 + policeAggression * 0.78;
-    const maxActivePolice = this.pWanted < WANTED_MIN_CHASE ? 0 : MAX_ACTIVE_POLICE;
+    const polSpawnCfg = POLICE_BALANCE.spawn;
+    const polLaneCfg = POLICE_BALANCE.laneAndMedian;
+    const polLatCfg = POLICE_BALANCE.lateralKinematics;
+    const polPursuitCfg = POLICE_BALANCE.pursuitAndAttack;
+    const polEvadeCfg = POLICE_BALANCE.evasion;
+    const polCombatCfg = POLICE_BALANCE.combatAndTakedown;
+    const polTrafficCfg = POLICE_BALANCE.trafficImpact;
+    const polRivalCfg = POLICE_BALANCE.rivalImpact;
+    const polRampCfg = POLICE_BALANCE.rampJump;
+    const polPairCfg = POLICE_BALANCE.pairSeparation;
+    const heliSpotCfg = HELICOPTER_BALANCE.spotlightAndCadence;
 
-    // Aggression-scaled pursuit parameters for the single active police interceptor (MAX_ACTIVE_POLICE = 1)
+    const aggressiveness =
+      POLICE_BALANCE.aggression.derivedBase + policeAggression * POLICE_BALANCE.aggression.derivedSpan;
+    const maxActivePolice =
+      this.pWanted < RACE_PRESSURE_BALANCE.wantedMinChase ? 0 : POLICE_BALANCE.maxActive;
+
+    // Aggression-scaled pursuit parameters for the single active police interceptor (POLICE_BALANCE.maxActive = 1)
     // Low (1★): clearly on player's tail, 0.62–0.68s telegraph, 2.8–3.4s interval, easy escape with normal turbo
     // Med (2★–3★): firm catch-up, 0.48–0.55s telegraph, 1.8–2.3s interval, sustained distance to evade
     // High (4★–5★): insistent pursuit, fast recovery, 0.35–0.44s telegraph, 1.1–1.5s interval, needs long/super nitro
-    const tierTelegraphSec =
-      policeBand === 3
-        ? 0.44 - bandFrac * 0.09 // 0.35s..0.44s
-        : policeBand === 2
-        ? 0.55 - bandFrac * 0.07 // 0.48s..0.55s
-        : 0.68 - bandFrac * 0.06; // 0.62s..0.68s
-    const tierAttackIntervalMin = policeBand === 3 ? 1.1 : policeBand === 2 ? 1.8 : 2.8;
-    const tierAttackIntervalSpan = policeBand === 3 ? 0.4 : policeBand === 2 ? 0.5 : 0.6;
-    const tierCatchupBonus =
-      policeBand === 3
-        ? 16.5 + bandFrac * 4.5
-        : policeBand === 2
-        ? 11.5 + bandFrac * 3.5
-        : 8.0 + bandFrac * 2.5;
-    const tierCatchupCap =
-      policeBand === 3
-        ? 83.0 + bandFrac * 3.5
-        : policeBand === 2
-        ? 75.5 + bandFrac * 3.5
-        : 70.0 + bandFrac * 2.5;
-    const tierFlankGap = policeBand === 3 ? 2.50 : policeBand === 2 ? 2.85 : 3.25;
-    const evadeDistThreshold = policeBand === 3 ? 86 : policeBand === 2 ? 74 : 58;
-    const evadeHoldSec = policeBand === 3 ? 4.2 : policeBand === 2 ? 3.4 : 2.3;
+    const tierTelegraphSec = bandCfg.telegraphBaseSec - bandFrac * bandCfg.telegraphFracReductionSec;
+    const tierAttackIntervalMin = bandCfg.attackIntervalMinSec;
+    const tierAttackIntervalSpan = bandCfg.attackIntervalSpanSec;
+    const tierCatchupBonus = bandCfg.catchupBonusBase + bandFrac * bandCfg.catchupBonusSpan;
+    const tierCatchupCap = bandCfg.catchupCapBase + bandFrac * bandCfg.catchupCapSpan;
+    const tierFlankGap = bandCfg.flankGap;
+    const evadeDistThreshold = bandCfg.evadeDistance;
+    const evadeHoldSec = bandCfg.evadeHoldTimeSec;
     const playerBaseSpeed = PLAYER_BASE_NORMAL_SPEED * speedStatMult;
 
     if (this.policeEvadeCooldown > 0) {
@@ -4601,7 +5041,7 @@ export class MotoFugaGame {
 
     // Only reset policeHits if player genuinely evades the pursuit or goes ~16s+ without a ram
     if (this.policeHits > 0) {
-      const decayRate = pursuingPoliceCount === 0 ? 1.25 : 1.0;
+      const decayRate = pursuingPoliceCount === 0 ? polCombatCfg.hitResetNoPursuitDecayMult : 1.0;
       this.policeHitResetTimer = Math.max(0, this.policeHitResetTimer - dt * decayRate);
       if (this.policeHitResetTimer <= 0) {
         this.policeHits = 0;
@@ -4615,20 +5055,24 @@ export class MotoFugaGame {
     if (this.policeSpawnTimer > 0) {
       this.policeSpawnTimer = Math.max(0, this.policeSpawnTimer - dt);
     }
-    if (this.pWanted < WANTED_MIN_CHASE && activePoliceCount === 0 && this.policeEvadeCooldown <= 0) {
+    if (
+      this.pWanted < RACE_PRESSURE_BALANCE.wantedMinChase &&
+      activePoliceCount === 0 &&
+      this.policeEvadeCooldown <= 0
+    ) {
       // Keep timer primed in 1.0s..1.8s so the first star always triggers a prompt spawn
-      if (this.policeSpawnTimer < 1.0 || this.policeSpawnTimer > 1.8) {
-        this.policeSpawnTimer = 1.0 + Math.random() * 0.8;
+      if (this.policeSpawnTimer < polSpawnCfg.delayMinSec || this.policeSpawnTimer > polSpawnCfg.delayMaxSec) {
+        this.policeSpawnTimer = polSpawnCfg.delayMinSec + Math.random() * polSpawnCfg.delaySpanSec;
       }
     } else if (
-      this.pWanted >= WANTED_MIN_CHASE &&
+      this.pWanted >= RACE_PRESSURE_BALANCE.wantedMinChase &&
       activePoliceCount === 0 &&
       !playerCalmMode &&
       this.policeEvadeCooldown <= 0 &&
-      this.policeSpawnTimer > 1.8
+      this.policeSpawnTimer > polSpawnCfg.delayMaxSec
     ) {
       // Never leave residual long timer blocking a 1★+ spawn when no cooldown is active
-      this.policeSpawnTimer = 1.0 + Math.random() * 0.8;
+      this.policeSpawnTimer = polSpawnCfg.delayMinSec + Math.random() * polSpawnCfg.delaySpanSec;
     }
 
     const wantedStars = this.getWantedLevel();
@@ -4641,10 +5085,10 @@ export class MotoFugaGame {
       const roomRight = sideMax - this.pLateral;
       const roomLeft = this.pLateral - sideMin;
       // Prioritize the side the cruiser is already on if it has enough room without squeezing the player off asphalt
-      if (Math.abs(relLat) > 0.65) {
+      if (Math.abs(relLat) > polLaneCfg.keepSideRelLatThreshold) {
         const curSide = relLat >= 0 ? 1 : -1;
         const curRoom = curSide > 0 ? roomRight : roomLeft;
-        if (curRoom >= 2.2) {
+        if (curRoom >= polLaneCfg.keepSideMinRoom) {
           return curSide;
         }
       }
@@ -4652,12 +5096,12 @@ export class MotoFugaGame {
     };
 
     if (
-      this.pWanted >= WANTED_MIN_CHASE &&
+      this.pWanted >= RACE_PRESSURE_BALANCE.wantedMinChase &&
       this.policeSpawnTimer <= 0 &&
       this.policeEvadeCooldown <= 0 &&
       activePoliceCount < maxActivePolice &&
-      activePoliceCount < MAX_ACTIVE_POLICE &&
-      this.pSpeed > 20 &&
+      activePoliceCount < POLICE_BALANCE.maxActive &&
+      this.pSpeed > polSpawnCfg.minPlayerSpeed &&
       !playerCalmMode
     ) {
       const slot = this.police.find((p) => !p.active);
@@ -4666,14 +5110,17 @@ export class MotoFugaGame {
         slot.state = 'chasing';
         slot.attackPhase = 'none';
         // Spawn behind the player, always travelling forward in the same direction
-        slot.s = this.pS - (42 + Math.random() * 14);
+        slot.s = this.pS - (polSpawnCfg.behindMinDist + Math.random() * polSpawnCfg.behindSpanDist);
         const polRoadHalfW = this.track.getRoadHalfWidthAt(slot.s);
         const polMedianHalfW = this.track.getMedianHalfWidthAt(slot.s);
-        const spawnCenterDeadZone = Math.max(0.6, polMedianHalfW);
+        const spawnCenterDeadZone = Math.max(polLaneCfg.centerDeadZoneMin, polMedianHalfW);
         const spawnSide: 1 | -1 =
           Math.abs(this.pLateral) <= spawnCenterDeadZone ? 1 : this.pLateral >= 0 ? 1 : -1;
-        const roadOuter = Math.max(2.5, polRoadHalfW - 2.1);
-        const medMargin = Math.min(roadOuter - 0.6, polMedianHalfW + 2.2);
+        const roadOuter = Math.max(polLaneCfg.roadOuterMin, polRoadHalfW - polLaneCfg.roadOuterMargin);
+        const medMargin = Math.min(
+          roadOuter - polLaneCfg.medianOuterGap,
+          polMedianHalfW + polSpawnCfg.medianMarginOffset
+        );
         const minL = spawnSide > 0 ? medMargin : -roadOuter;
         const maxL = spawnSide > 0 ? roadOuter : -medMargin;
         const roomRight = maxL - this.pLateral;
@@ -4681,14 +5128,14 @@ export class MotoFugaGame {
         slot.committedSide = spawnSide;
         slot.targetSide = spawnSide;
         slot.attackSide =
-          Math.abs(roomRight - roomLeft) > 1.5
+          Math.abs(roomRight - roomLeft) > polSpawnCfg.attackSideRoomDiff
             ? roomRight >= roomLeft
               ? 1
               : -1
             : Math.random() < 0.5
             ? -1
             : 1;
-        const spawnLat = this.pLateral + slot.attackSide * 3.6;
+        const spawnLat = this.pLateral + slot.attackSide * polSpawnCfg.lateralOffset;
         slot.lateral = Math.max(minL, Math.min(maxL, spawnLat));
         slot.holdLaneLat = slot.lateral;
         slot.targetLaneLat = slot.lateral;
@@ -4702,11 +5149,14 @@ export class MotoFugaGame {
         slot.airborne = false;
         slot.rampCooldown = 0;
         slot.jumpingRampIdx = -1;
-        slot.sideLockTimer = 1.6 + Math.random() * 0.6;
+        slot.sideLockTimer = polSpawnCfg.sideLockMinSec + Math.random() * polSpawnCfg.sideLockSpanSec;
         slot.laneReactionTimer = 0;
-        slot.laneCrossCooldown = 1.0;
+        slot.laneCrossCooldown = polSpawnCfg.laneCrossCooldownSec;
         slot.pendingPlayerSide = 0;
-        slot.laneAdjustCooldown = wantedStars <= 2 ? 1.4 : 0.45;
+        slot.laneAdjustCooldown =
+          wantedStars < polLaneCfg.crossMedianMinStars
+            ? polSpawnCfg.laneAdjustLowStarsSec
+            : polSpawnCfg.laneAdjustHighStarsSec;
         slot.telegraphTimer = 0;
         slot.attackTimer = 0;
         slot.ramCooldown = 0;
@@ -4717,19 +5167,19 @@ export class MotoFugaGame {
         slot.obstacleDelayTimer = 0;
         slot.mesh.visible = true;
         slot.blobShadow.visible = true;
-        this.policeSpawnTimer = 1.0 + Math.random() * 0.8;
+        this.policeSpawnTimer = polSpawnCfg.delayMinSec + Math.random() * polSpawnCfg.delaySpanSec;
         if (this.policeCalloutCooldown <= 0) {
           this.callbacks.onCallout(
             policeBand === 3 ? 'PERSEGUIÇÃO INTENSA!' : 'VIATURA NA COLA!',
             'warn'
           );
-          this.policeCalloutCooldown = 3.5;
+          this.policeCalloutCooldown = polSpawnCfg.calloutCooldownSec;
         }
       }
     }
 
-    const POLICE_SOLID_HALF_L = 3.35; // Real police car half-length (2.35) + bike half-length (1.0)
-    const POLICE_SOLID_HALF_W = 1.55; // Real police car half-width (1.08) + bike half-width (0.47)
+    const POLICE_SOLID_HALF_L = POLICE_BALANCE.collider.solidHalfLength;
+    const POLICE_SOLID_HALF_W = POLICE_BALANCE.collider.solidHalfWidth;
     let nearestPoliceDist = 999;
 
     for (let i = 0; i < this.police.length; i++) {
@@ -4748,10 +5198,16 @@ export class MotoFugaGame {
       const pPolRoadHalfW = this.track.getRoadHalfWidthAt(p.s);
       const pPolMedianHalfW = this.track.getMedianHalfWidthAt(p.s);
       const pPolCarriageCenter = (pPolRoadHalfW + pPolMedianHalfW) * 0.5;
-      const roadOuterLimit = Math.max(2.5, pPolRoadHalfW - 2.1);
-      const medianSafeMargin = Math.min(roadOuterLimit - 0.6, pPolMedianHalfW + 2.1);
-      const centerDeadZone = Math.max(0.6, pPolMedianHalfW);
-      const firmSideMargin = Math.max(1.0, pPolMedianHalfW + 0.8);
+      const roadOuterLimit = Math.max(polLaneCfg.roadOuterMin, pPolRoadHalfW - polLaneCfg.roadOuterMargin);
+      const medianSafeMargin = Math.min(
+        roadOuterLimit - polLaneCfg.medianOuterGap,
+        pPolMedianHalfW + polLaneCfg.medianSafeMarginOffset
+      );
+      const centerDeadZone = Math.max(polLaneCfg.centerDeadZoneMin, pPolMedianHalfW);
+      const firmSideMargin = Math.max(
+        polLaneCfg.firmSideMarginMin,
+        pPolMedianHalfW + polLaneCfg.firmSideMarginMedianOffset
+      );
 
       // Continuous track lateral space: keep p.lateral directly in meters without normalized jumps
       const playerSide: 1 | -1 | 0 =
@@ -4765,14 +5221,13 @@ export class MotoFugaGame {
       if (absDist < nearestPoliceDist) nearestPoliceDist = absDist;
 
       // Star-gated carriageway commitment & delayed cross-median reaction (3★–5★ only)
-      const starReactionSec =
-        wantedStars >= 5 ? 0.35 : wantedStars === 4 ? 0.45 : 0.55; // 0.35s–0.55s at 3★–5★, never 0
+      const starReactionSec = getPoliceStarReactionSec(wantedStars);
 
       if (playerCalmMode || p.state === 'evaded') {
         p.targetSide = p.committedSide;
         p.laneReactionTimer = 0;
         p.pendingPlayerSide = 0;
-      } else if (wantedStars <= 2) {
+      } else if (wantedStars < polLaneCfg.crossMedianMinStars) {
         // 1★–2★: NEVER cross center/median to chase into the opposite side
         p.targetSide = p.committedSide;
         p.laneReactionTimer = 0;
@@ -4781,7 +5236,10 @@ export class MotoFugaGame {
         // 3★–5★: may cross center/median, strictly respecting reaction delay + cross cooldown
         if (playerSide === 0) {
           // Player is on the center axis/median: side undefined, hold steady on current targetSide
-          p.laneReactionTimer = Math.max(0, p.laneReactionTimer - dt * 0.5);
+          p.laneReactionTimer = Math.max(
+            0,
+            p.laneReactionTimer - dt * polLaneCfg.centerDeadZoneReactionDecayMult
+          );
         } else if (playerSide === p.targetSide) {
           p.laneReactionTimer = 0;
           p.pendingPlayerSide = 0;
@@ -4796,11 +5254,15 @@ export class MotoFugaGame {
             p.targetSide = playerSide;
             p.laneReactionTimer = 0;
             p.pendingPlayerSide = 0;
-            p.laneCrossCooldown = 1.0 + Math.random() * 0.4; // 1.0s–1.4s before crossing again
+            p.laneCrossCooldown =
+              polLaneCfg.laneCrossCooldownMinSec + Math.random() * polLaneCfg.laneCrossCooldownSpanSec;
             const newSideMin = p.targetSide > 0 ? medianSafeMargin : -roadOuterLimit;
             const newSideMax = p.targetSide > 0 ? roadOuterLimit : -medianSafeMargin;
             p.attackSide = pickLockedAttackSide(p, newSideMin, newSideMax);
-            p.sideLockTimer = Math.max(p.sideLockTimer, 1.5 + Math.random() * 0.7);
+            p.sideLockTimer = Math.max(
+              p.sideLockTimer,
+              polLaneCfg.sideLockMinSec + Math.random() * polLaneCfg.sideLockSpanSec
+            );
             p.targetLaneLat = Math.max(
               newSideMin,
               Math.min(newSideMax, this.pLateral + p.attackSide * tierFlankGap)
@@ -4826,10 +5288,13 @@ export class MotoFugaGame {
       // Continuous physical clamp for p.lateral (never flips sign in one frame)
       let physMinLat = -roadOuterLimit;
       let physMaxLat = roadOuterLimit;
-      if (wantedStars <= 2 || playerCalmMode || p.state === 'evaded') {
-        if (p.committedSide > 0 && p.lateral >= medianSafeMargin - 0.05) {
+      if (wantedStars < polLaneCfg.crossMedianMinStars || playerCalmMode || p.state === 'evaded') {
+        if (p.committedSide > 0 && p.lateral >= medianSafeMargin - polLaneCfg.physClampEdgeTolerance) {
           physMinLat = medianSafeMargin;
-        } else if (p.committedSide < 0 && p.lateral <= -(medianSafeMargin - 0.05)) {
+        } else if (
+          p.committedSide < 0 &&
+          p.lateral <= -(medianSafeMargin - polLaneCfg.physClampEdgeTolerance)
+        ) {
           physMaxLat = -medianSafeMargin;
         }
       }
@@ -4839,37 +5304,38 @@ export class MotoFugaGame {
 
       let targetSpeed = this.pSpeed;
       let desiredLat = p.lateral;
-      let latResponsiveness = 2.0;
-      let maxLatSpeed = 2.6 + aggressiveness * 1.6;
-      let maxLatAccel = 7.5 + aggressiveness * 3.5;
+      let latResponsiveness: number = polLatCfg.defaultResp;
+      let maxLatSpeed = polLatCfg.defaultMaxSpeedBase + aggressiveness * polLatCfg.defaultMaxSpeedAggr;
+      let maxLatAccel = polLatCfg.defaultMaxAccelBase + aggressiveness * polLatCfg.defaultMaxAccelAggr;
 
       // Real evasion check (high-speed nitro/distance escape OR 1★–2★ contramão escape)
       if (!playerCalmMode && (p.state === 'chasing' || p.state === 'attacking')) {
         const highSpeedEscape =
           policeBand === 3
-            ? this.pSpeed >= playerBaseSpeed * 1.03 &&
+            ? this.pSpeed >= playerBaseSpeed * bandCfg.escapeSpeedMult &&
               (this.recentSuperNitroTimer > 0 ||
                 (this.pTurboActive && this.pNitroMode === 'blue') ||
                 p.obstacleDelayTimer > 0 ||
-                (this.recentNitroTimer > 0 && deltaS > 94))
+                (this.recentNitroTimer > 0 && deltaS > bandCfg.escapeRecentNitroDeltaS))
             : policeBand === 2
-            ? this.pSpeed >= playerBaseSpeed * 0.99 &&
+            ? this.pSpeed >= playerBaseSpeed * bandCfg.escapeSpeedMult &&
               (this.pTurboActive || this.recentNitroTimer > 0 || p.obstacleDelayTimer > 0)
-            : this.pSpeed >= playerBaseSpeed * 0.94 &&
+            : this.pSpeed >= playerBaseSpeed * bandCfg.escapeSpeedMult &&
               (this.pTurboActive ||
                 this.recentNitroTimer > 0 ||
                 p.obstacleDelayTimer > 0 ||
-                (this.pWanted < WANTED_MIN_CHASE && deltaS > 58));
+                (this.pWanted < RACE_PRESSURE_BALANCE.wantedMinChase &&
+                  deltaS > bandCfg.escapeUnwantedDeltaS));
 
         const distanceEvade = deltaS > evadeDistThreshold && highSpeedEscape;
         const contramaoEvade =
-          wantedStars <= 2 &&
+          wantedStars < polLaneCfg.crossMedianMinStars &&
           playerOnOppositeSide &&
-          this.pSpeed >= playerBaseSpeed * 0.55 &&
-          deltaS > -35;
+          this.pSpeed >= playerBaseSpeed * polEvadeCfg.contramaoMinSpeedMult &&
+          deltaS > polEvadeCfg.contramaoMinDeltaS;
 
         if (distanceEvade || contramaoEvade) {
-          p.evadeProgressTimer += dt * (distanceEvade ? 1.0 : 0.9);
+          p.evadeProgressTimer += dt * (distanceEvade ? 1.0 : polEvadeCfg.contramaoProgressRateMult);
           if (p.evadeProgressTimer >= evadeHoldSec) {
             p.state = 'evaded';
             p.attackPhase = 'none';
@@ -4880,19 +5346,20 @@ export class MotoFugaGame {
             p.sideLockTimer = 0;
             p.pendingPlayerSide = 0;
             p.laneAdjustCooldown = 0;
-            this.pScore += 300;
+            this.pScore += polEvadeCfg.scoreBonus;
 
-            // Reduce pWanted by 45 points (snap to 0 if < WANTED_MIN_CHASE), reset policeHits and decay delay
-            this.pWanted = Math.max(0, this.pWanted - 45);
-            if (this.pWanted < WANTED_MIN_CHASE) {
+            // Reduce pWanted by evadeWantedDrop (snap to 0 if < wantedMinChase), reset policeHits and decay delay
+            this.pWanted = Math.max(0, this.pWanted - polEvadeCfg.evadeWantedDrop);
+            if (this.pWanted < RACE_PRESSURE_BALANCE.wantedMinChase) {
               this.pWanted = 0;
             }
             this.policeHits = 0;
             this.policeHitResetTimer = 0;
             this.pWantedDecayDelay = 0;
 
-            // Moderate respawn cooldown (5.5s..6.5s) before cruiser can reappear if pWanted >= WANTED_MIN_CHASE
-            const evadeCooldown = 5.5 + Math.random() * 1.0;
+            // Moderate respawn cooldown (5.5s..6.5s) before cruiser can reappear if pWanted >= wantedMinChase
+            const evadeCooldown =
+              polEvadeCfg.respawnCooldownMinSec + Math.random() * polEvadeCfg.respawnCooldownSpanSec;
             this.policeEvadeCooldown = Math.max(this.policeEvadeCooldown, evadeCooldown);
             this.policeSpawnTimer = Math.max(this.policeSpawnTimer, evadeCooldown);
 
@@ -4900,18 +5367,22 @@ export class MotoFugaGame {
             this.heliSpotMode = 'searching';
             this.heliTargetKind = 'none';
             this.heliTargetRivalIdx = -1;
-            this.heliSpotTimer = 4.5 + Math.random() * 1.0;
+            this.heliSpotTimer = heliSpotCfg.breatherMinSec + Math.random() * heliSpotCfg.breatherSpanSec;
 
             this.callbacks.onCallout('DESPISTOU!', 'cyan');
-            this.policeCalloutCooldown = 2.4;
+            this.policeCalloutCooldown = polEvadeCfg.calloutCooldownSec;
             this.callbacks.onHudUpdate(this.getSnapshot());
           }
         } else if (p.evadeProgressTimer > 0) {
-          if (wantedStars <= 2 && playerSide === p.committedSide) {
+          if (wantedStars < polLaneCfg.crossMedianMinStars && playerSide === p.committedSide) {
             // Player returned to the cruiser's side before finishing contramão evade: interrupt cleanly
             p.evadeProgressTimer = 0;
           } else {
-            const decayMult = this.pSpeed < playerBaseSpeed * 0.92 || deltaS < evadeDistThreshold * 0.75 ? 2.5 : 1.4;
+            const decayMult =
+              this.pSpeed < playerBaseSpeed * polEvadeCfg.decayFastSpeedMult ||
+              deltaS < evadeDistThreshold * polEvadeCfg.decayFastDistMult
+                ? polEvadeCfg.decayFastRate
+                : polEvadeCfg.decayNormalRate;
             p.evadeProgressTimer = Math.max(0, p.evadeProgressTimer - dt * decayMult);
           }
         }
@@ -4919,11 +5390,11 @@ export class MotoFugaGame {
 
       if (p.stunTimer > 0) {
         // Recently collided with traffic or a rival: slowed & disoriented, stays in 'chasing' so player must capitalize to evade
-        targetSpeed = Math.max(16, this.pSpeed - 24);
+        targetSpeed = Math.max(polPursuitCfg.stunMinSpeed, this.pSpeed - polPursuitCfg.stunSpeedOffset);
         desiredLat = p.lateral;
-        latResponsiveness = 1.2;
-        maxLatSpeed = 1.8;
-        maxLatAccel = 5.5;
+        latResponsiveness = polLatCfg.stunResp;
+        maxLatSpeed = polLatCfg.stunMaxSpeed;
+        maxLatAccel = polLatCfg.stunMaxAccel;
       } else if (playerCalmMode) {
         // Calm containment mode during player crash/flash/respawn: hold own lane, keep safe distance, no attackSide flip
         p.attackPhase = 'none';
@@ -4934,33 +5405,59 @@ export class MotoFugaGame {
         desiredLat = Math.max(calmMin, Math.min(calmMax, p.holdLaneLat));
         if (p.state === 'evaded') {
           // Keep retreating smoothly behind player after takedown or evasion
-          targetSpeed = Math.max(4, Math.min(12, this.pSpeed - 10));
+          targetSpeed = Math.max(
+            polPursuitCfg.calmEvadedMinSpeed,
+            Math.min(polPursuitCfg.calmEvadedMaxSpeed, this.pSpeed - polPursuitCfg.calmEvadedSpeedOffset)
+          );
         } else {
           targetSpeed =
-            relS > -24
-              ? Math.max(12, Math.min(p.speed, this.pSpeed - 9))
-              : Math.max(16, Math.min(44, this.pSpeed - 4));
+            relS > polPursuitCfg.calmNearRelS
+              ? Math.max(
+                  polPursuitCfg.calmNearMinSpeed,
+                  Math.min(p.speed, this.pSpeed - polPursuitCfg.calmNearSpeedOffset)
+                )
+              : Math.max(
+                  polPursuitCfg.calmFarMinSpeed,
+                  Math.min(polPursuitCfg.calmFarMaxSpeed, this.pSpeed - polPursuitCfg.calmFarSpeedOffset)
+                );
         }
-        latResponsiveness = 1.4;
-        maxLatSpeed = 1.5;
-        maxLatAccel = 5.0;
+        latResponsiveness = polLatCfg.calmResp;
+        maxLatSpeed = polLatCfg.calmMaxSpeed;
+        maxLatAccel = polLatCfg.calmMaxAccel;
         if (p.state === 'attacking') {
           p.state = 'chasing';
         }
-        if (p.state === 'evaded' && (deltaS > 95 || deltaS < -95)) {
+        if (
+          p.state === 'evaded' &&
+          (deltaS > polPursuitCfg.evadedDespawnDist || deltaS < -polPursuitCfg.evadedDespawnDist)
+        ) {
           this.deactivatePoliceAgent(p);
           continue;
         }
       } else if (p.state === 'chasing') {
         // Persistent rubber-banding scaled by policeAggression: always recovers into pursuit zone at normal player speed
-        if (relS > 6.5) {
+        if (relS > polPursuitCfg.overshootRelS) {
           // Overshot ahead of player: ease smoothly back into flank position instead of despawning
-          const overshootBrake = Math.min(20, 5.5 + (relS - 6.5) * 0.7);
-          targetSpeed = Math.max(20, this.pSpeed - overshootBrake);
+          const overshootBrake = Math.min(
+            polPursuitCfg.overshootBrakeMax,
+            polPursuitCfg.overshootBrakeBase +
+              (relS - polPursuitCfg.overshootRelS) * polPursuitCfg.overshootBrakeSlope
+          );
+          targetSpeed = Math.max(polPursuitCfg.overshootMinSpeed, this.pSpeed - overshootBrake);
         } else {
           const distGap = Math.max(0, deltaS);
-          const distBoost = Math.min(13.0, Math.max(0, (distGap - 8) * (0.20 + policeAggression * 0.20)));
-          const strandedBoost = deltaS > 95 && p.evadeProgressTimer <= 0.1 ? 5.5 : 0;
+          const distBoost = Math.min(
+            polPursuitCfg.distBoostMax,
+            Math.max(
+              0,
+              (distGap - polPursuitCfg.distBoostStartGap) *
+                (polPursuitCfg.distBoostBaseSlope + policeAggression * polPursuitCfg.distBoostAggrSlope)
+            )
+          );
+          const strandedBoost =
+            deltaS > polPursuitCfg.strandedGap && p.evadeProgressTimer <= polPursuitCfg.strandedEvadeTimerMax
+              ? polPursuitCfg.strandedBoost
+              : 0;
           const refSpeed = Math.max(this.pSpeed, playerBaseSpeed);
           const rawCatchup = refSpeed + tierCatchupBonus + distBoost + strandedBoost;
           // At normal player speed (no nitro), never let cap drop below playerBaseSpeed + tierCatchupBonus
@@ -4968,49 +5465,69 @@ export class MotoFugaGame {
           targetSpeed = Math.min(effCap, rawCatchup);
         }
 
-        if (wantedStars <= 2 && playerOnOppositeSide) {
+        if (wantedStars < polLaneCfg.crossMedianMinStars && playerOnOppositeSide) {
           // 1★–2★ with player on opposite side: cruise straight & steady on own carriageway (never hug/stuck on median)
-          const cruiseInner = p.committedSide > 0 ? medianSafeMargin + 0.8 : -(roadOuterLimit - 0.5);
-          const cruiseOuter = p.committedSide > 0 ? roadOuterLimit - 0.5 : -(medianSafeMargin + 0.8);
+          const cruiseInner =
+            p.committedSide > 0
+              ? medianSafeMargin + polLatCfg.oppositeSideInnerOffset
+              : -(roadOuterLimit - polLatCfg.oppositeSideOuterInset);
+          const cruiseOuter =
+            p.committedSide > 0
+              ? roadOuterLimit - polLatCfg.oppositeSideOuterInset
+              : -(medianSafeMargin + polLatCfg.oppositeSideInnerOffset);
           const stableMin = Math.min(cruiseInner, cruiseOuter);
           const stableMax = Math.max(cruiseInner, cruiseOuter);
           p.targetLaneLat = Math.max(stableMin, Math.min(stableMax, p.targetLaneLat));
           desiredLat = p.targetLaneLat;
-          latResponsiveness = 1.4;
-          maxLatSpeed = 2.0;
-          maxLatAccel = 5.5;
+          latResponsiveness = polLatCfg.oppositeSideCruiseResp;
+          maxLatSpeed = polLatCfg.oppositeSideCruiseMaxSpeed;
+          maxLatAccel = polLatCfg.oppositeSideCruiseMaxAccel;
         } else if (crossingMedian) {
           // 3★–5★ smoothly crossing the center/median into targetSide
           desiredLat = Math.max(
             sideMinLat,
             Math.min(sideMaxLat, p.targetLaneLat)
           );
-          latResponsiveness = 2.0 + aggressiveness * 0.8;
-          maxLatSpeed = 4.2 + aggressiveness * 1.2; // <= 5.4 m/s, well below player's ~15 m/s agility
-          maxLatAccel = 8.5 + aggressiveness * 2.5;
+          latResponsiveness = polLatCfg.crossingMedianRespBase + aggressiveness * polLatCfg.crossingMedianRespAggr;
+          maxLatSpeed =
+            polLatCfg.crossingMedianMaxSpeedBase + aggressiveness * polLatCfg.crossingMedianMaxSpeedAggr;
+          maxLatAccel =
+            polLatCfg.crossingMedianMaxAccelBase + aggressiveness * polLatCfg.crossingMedianMaxAccelAggr;
         } else {
           // Same carriageway pursuit: update targetLaneLat only on reaction cadence (never mirror every frame)
           if (playerSide === p.committedSide && p.laneAdjustCooldown <= 0) {
             if (p.sideLockTimer <= 0) {
               p.attackSide = pickLockedAttackSide(p, sideMinLat, sideMaxLat);
-              p.sideLockTimer = 1.5 + Math.random() * 0.7;
+              p.sideLockTimer = polLaneCfg.sideLockMinSec + Math.random() * polLaneCfg.sideLockSpanSec;
             }
-            const canAdjustLane = wantedStars >= 3 || p.ramCooldown <= 0.45;
+            const canAdjustLane =
+              wantedStars >= polLaneCfg.crossMedianMinStars ||
+              p.ramCooldown <= polLaneCfg.lowStarsRamAdjustThresholdSec;
             if (canAdjustLane) {
               p.targetLaneLat = Math.max(
                 sideMinLat,
                 Math.min(sideMaxLat, this.pLateral + p.attackSide * tierFlankGap)
               );
               p.laneAdjustCooldown =
-                wantedStars <= 2
-                  ? 1.35 + Math.random() * 0.55 // 1★–2★: slow lane adjustment so player can dodge cleanly
-                  : starReactionSec;            // 3★–5★: 0.35s–0.55s reaction delay
+                wantedStars < polLaneCfg.crossMedianMinStars
+                  ? polLaneCfg.lowStarsLaneAdjustMinSec +
+                    Math.random() * polLaneCfg.lowStarsLaneAdjustSpanSec
+                  : starReactionSec;
             }
           }
           desiredLat = Math.max(sideMinLat, Math.min(sideMaxLat, p.targetLaneLat));
-          latResponsiveness = wantedStars <= 2 ? 1.65 : 2.1 + aggressiveness * 0.9;
-          maxLatSpeed = wantedStars <= 2 ? 2.4 + aggressiveness * 0.7 : 3.2 + aggressiveness * 1.5;
-          maxLatAccel = wantedStars <= 2 ? 6.5 : 8.0 + aggressiveness * 2.8;
+          latResponsiveness =
+            wantedStars < polLaneCfg.crossMedianMinStars
+              ? polLatCfg.sameSideLowStarsResp
+              : polLatCfg.sameSideHighStarsRespBase + aggressiveness * polLatCfg.sameSideHighStarsRespAggr;
+          maxLatSpeed =
+            wantedStars < polLaneCfg.crossMedianMinStars
+              ? polLatCfg.sameSideLowStarsMaxSpeedBase + aggressiveness * polLatCfg.sameSideLowStarsMaxSpeedAggr
+              : polLatCfg.sameSideHighStarsMaxSpeedBase + aggressiveness * polLatCfg.sameSideHighStarsMaxSpeedAggr;
+          maxLatAccel =
+            wantedStars < polLaneCfg.crossMedianMinStars
+              ? polLatCfg.sameSideLowStarsMaxAccel
+              : polLatCfg.sameSideHighStarsMaxAccelBase + aggressiveness * polLatCfg.sameSideHighStarsMaxAccelAggr;
         }
 
         p.holdLaneLat = p.lateral;
@@ -5018,26 +5535,30 @@ export class MotoFugaGame {
         if (
           !crossingMedian &&
           playerSide === p.committedSide &&
-          relS >= -6.5 &&
-          relS <= 6.5 &&
+          relS >= polPursuitCfg.attackTriggerRelSMin &&
+          relS <= polPursuitCfg.attackTriggerRelSMax &&
           p.ramCooldown <= 0
         ) {
           p.state = 'attacking';
           p.attackPhase = 'telegraph';
           p.telegraphTimer = tierTelegraphSec;
-          p.attackTimer = 1.25 + aggressiveness * 0.65;
+          p.attackTimer =
+            polPursuitCfg.attackTimerBaseSec + aggressiveness * polPursuitCfg.attackTimerAggrSec;
           // Lock attackSide for the entire attack & recovery (only re-evaluate if sideLockTimer expired)
           if (p.sideLockTimer <= 0) {
             p.attackSide = pickLockedAttackSide(p, sideMinLat, sideMaxLat);
           }
-          p.sideLockTimer = Math.max(p.sideLockTimer, 1.6 + Math.random() * 0.6);
+          p.sideLockTimer = Math.max(
+            p.sideLockTimer,
+            polSpawnCfg.sideLockMinSec + Math.random() * polSpawnCfg.sideLockSpanSec
+          );
           p.targetLaneLat = Math.max(
             sideMinLat,
-            Math.min(sideMaxLat, this.pLateral + p.attackSide * (tierFlankGap - 0.35))
+            Math.min(sideMaxLat, this.pLateral + p.attackSide * (tierFlankGap - polPursuitCfg.telegraphFlankInset))
           );
         }
       } else if (p.state === 'attacking') {
-        if (wantedStars <= 2 && playerOnOppositeSide) {
+        if (wantedStars < polLaneCfg.crossMedianMinStars && playerOnOppositeSide) {
           // Player escaped to contramão at 1★–2★: abort attack cleanly without crossing center
           p.state = 'chasing';
           p.attackPhase = 'none';
@@ -5046,69 +5567,88 @@ export class MotoFugaGame {
         } else if (p.attackPhase === 'telegraph') {
           // Clear warning alignment alongside player with attackSide strictly locked
           p.telegraphTimer -= dt;
-          const catchAdj = Math.max(-3.5, Math.min(6.0, -relS * 1.45));
-          targetSpeed = Math.min(tierCatchupCap, Math.max(24, this.pSpeed + catchAdj));
+          const catchAdj = Math.max(
+            polPursuitCfg.telegraphCatchAdjMin,
+            Math.min(polPursuitCfg.telegraphCatchAdjMax, -relS * polPursuitCfg.telegraphCatchAdjSlope)
+          );
+          targetSpeed = Math.min(tierCatchupCap, Math.max(polPursuitCfg.telegraphMinSpeed, this.pSpeed + catchAdj));
           if (playerSide === p.committedSide) {
             p.targetLaneLat = Math.max(
               sideMinLat,
-              Math.min(sideMaxLat, this.pLateral + p.attackSide * (tierFlankGap - 0.35))
+              Math.min(sideMaxLat, this.pLateral + p.attackSide * (tierFlankGap - polPursuitCfg.telegraphFlankInset))
             );
           }
           desiredLat = Math.max(sideMinLat, Math.min(sideMaxLat, p.targetLaneLat));
-          latResponsiveness = 2.2;
-          maxLatSpeed = 3.0;
-          maxLatAccel = 7.5;
+          latResponsiveness = polLatCfg.telegraphResp;
+          maxLatSpeed = polLatCfg.telegraphMaxSpeed;
+          maxLatAccel = polLatCfg.telegraphMaxAccel;
           if (p.telegraphTimer <= 0) {
             p.attackPhase = 'lunge';
           }
         } else if (p.attackPhase === 'lunge') {
           p.attackTimer -= dt;
-          if (relS <= 4.5) {
+          if (relS <= polPursuitCfg.lungeBehindRelSMax) {
             // Smooth, damped lateral lunge keeping attackSide locked (if player cuts across, stay committed)
-            targetSpeed = Math.min(tierCatchupCap, Math.max(this.pSpeed, playerBaseSpeed) + 2.2 + aggressiveness * 3.8);
+            targetSpeed = Math.min(
+              tierCatchupCap,
+              Math.max(this.pSpeed, playerBaseSpeed) +
+                polPursuitCfg.lungeSpeedBonusBase +
+                aggressiveness * polPursuitCfg.lungeSpeedBonusAggr
+            );
             if (playerSide === p.committedSide) {
-              const playerStillOnTargetSide = (p.lateral - this.pLateral) * p.attackSide >= -0.6;
+              const playerStillOnTargetSide =
+                (p.lateral - this.pLateral) * p.attackSide >= polPursuitCfg.lungeTargetSideTolerance;
               if (playerStillOnTargetSide) {
                 p.targetLaneLat = Math.max(
                   sideMinLat,
-                  Math.min(sideMaxLat, this.pLateral + p.attackSide * 0.48)
+                  Math.min(sideMaxLat, this.pLateral + p.attackSide * polPursuitCfg.lungeTargetGap)
                 );
               }
             }
             desiredLat = Math.max(sideMinLat, Math.min(sideMaxLat, p.targetLaneLat));
-            latResponsiveness = 2.5 + aggressiveness * 1.2;
-            maxLatSpeed = 3.8 + aggressiveness * 1.4; // <= 5.2 m/s, gives player real juke window
-            maxLatAccel = 9.0 + aggressiveness * 2.5;
+            latResponsiveness = polLatCfg.lungeBehindRespBase + aggressiveness * polLatCfg.lungeBehindRespAggr;
+            maxLatSpeed =
+              polLatCfg.lungeBehindMaxSpeedBase + aggressiveness * polLatCfg.lungeBehindMaxSpeedAggr;
+            maxLatAccel =
+              polLatCfg.lungeBehindMaxAccelBase + aggressiveness * polLatCfg.lungeBehindMaxAccelAggr;
           } else {
             // Slightly ahead: measured lane pressure with room to weave past
-            targetSpeed = Math.max(30, this.pSpeed - (1.4 - aggressiveness * 0.6));
+            targetSpeed = Math.max(
+              polPursuitCfg.lungeAheadMinSpeed,
+              this.pSpeed - (polPursuitCfg.lungeAheadBrakeBase - aggressiveness * polPursuitCfg.lungeAheadBrakeAggr)
+            );
             if (playerSide === p.committedSide && p.laneAdjustCooldown <= 0) {
               p.targetLaneLat = Math.max(
                 sideMinLat,
-                Math.min(sideMaxLat, this.pLateral + p.attackSide * 0.85)
+                Math.min(sideMaxLat, this.pLateral + p.attackSide * polPursuitCfg.lungeAheadTargetGap)
               );
-              p.laneAdjustCooldown = 0.4;
+              p.laneAdjustCooldown = polPursuitCfg.lungeAheadLaneAdjustSec;
             }
             desiredLat = Math.max(sideMinLat, Math.min(sideMaxLat, p.targetLaneLat));
-            latResponsiveness = 2.1 + aggressiveness * 1.0;
-            maxLatSpeed = 3.4 + aggressiveness * 1.1;
-            maxLatAccel = 8.0 + aggressiveness * 2.0;
+            latResponsiveness = polLatCfg.lungeAheadRespBase + aggressiveness * polLatCfg.lungeAheadRespAggr;
+            maxLatSpeed =
+              polLatCfg.lungeAheadMaxSpeedBase + aggressiveness * polLatCfg.lungeAheadMaxSpeedAggr;
+            maxLatAccel =
+              polLatCfg.lungeAheadMaxAccelBase + aggressiveness * polLatCfg.lungeAheadMaxAccelAggr;
           }
         } else {
           // 'recover': brief backoff after landing a ram hit so cruiser separates cleanly, keeping attackSide locked
           p.attackTimer -= dt;
-          targetSpeed = Math.max(20, this.pSpeed - 5.5);
+          targetSpeed = Math.max(polPursuitCfg.recoverMinSpeed, this.pSpeed - polPursuitCfg.recoverSpeedOffset);
           desiredLat = Math.max(
             sideMinLat,
-            Math.min(sideMaxLat, p.targetLaneLat + p.attackSide * 1.4)
+            Math.min(sideMaxLat, p.targetLaneLat + p.attackSide * polPursuitCfg.recoverLateralOffset)
           );
-          latResponsiveness = 1.8;
-          maxLatSpeed = 2.5;
-          maxLatAccel = 6.5;
+          latResponsiveness = polLatCfg.recoverResp;
+          maxLatSpeed = polLatCfg.recoverMaxSpeed;
+          maxLatAccel = polLatCfg.recoverMaxAccel;
           if (p.attackTimer <= 0) {
             p.state = 'chasing';
             p.attackPhase = 'none';
-            p.sideLockTimer = Math.max(p.sideLockTimer, 1.5 + Math.random() * 0.7);
+            p.sideLockTimer = Math.max(
+              p.sideLockTimer,
+              polLaneCfg.sideLockMinSec + Math.random() * polLaneCfg.sideLockSpanSec
+            );
           }
         }
 
@@ -5117,37 +5657,42 @@ export class MotoFugaGame {
         if (
           p.state === 'attacking' &&
           p.attackPhase !== 'recover' &&
-          (p.attackTimer <= 0 || relS < -14 || relS > 16)
+          (p.attackTimer <= 0 ||
+            relS < polPursuitCfg.attackMissRelSMin ||
+            relS > polPursuitCfg.attackMissRelSMax)
         ) {
           p.state = 'chasing';
           p.attackPhase = 'none';
           p.telegraphTimer = 0;
           p.ramCooldown = tierAttackIntervalMin + Math.random() * tierAttackIntervalSpan;
-          p.sideLockTimer = Math.max(p.sideLockTimer, 1.5 + Math.random() * 0.7);
+          p.sideLockTimer = Math.max(
+            p.sideLockTimer,
+            polLaneCfg.sideLockMinSec + Math.random() * polLaneCfg.sideLockSpanSec
+          );
         }
       } else if (p.state === 'evaded') {
         // Genuinely evaded or pursuit ended: drop back smoothly on own committedSide and exit scene naturally
         p.attackPhase = 'none';
         p.evadeProgressTimer = 0;
-        targetSpeed = Math.max(12, this.pSpeed - 24);
+        targetSpeed = Math.max(polPursuitCfg.evadedMinSpeed, this.pSpeed - polPursuitCfg.evadedSpeedOffset);
         desiredLat = p.committedSide < 0 ? -pPolCarriageCenter : pPolCarriageCenter;
-        latResponsiveness = 1.5;
-        maxLatSpeed = 2.1;
-        maxLatAccel = 5.5;
-        if (deltaS > 95 || deltaS < -95) {
+        latResponsiveness = polLatCfg.evadedResp;
+        maxLatSpeed = polLatCfg.evadedMaxSpeed;
+        maxLatAccel = polLatCfg.evadedMaxAccel;
+        if (deltaS > polPursuitCfg.evadedDespawnDist || deltaS < -polPursuitCfg.evadedDespawnDist) {
           this.deactivatePoliceAgent(p);
           continue;
         }
       }
 
       // Police <-> Police steering separation & open-gap guarantee on the asphalt (wrap-safe via signedTrackDelta)
-      const usableCarriageW = Math.max(2.6, sideMaxLat - sideMinLat);
-      const minCenterGap = Math.min(usableCarriageW * 0.65, 4.6); // Leaves >= 2.4m clear asphalt (> 2.5x bike width)
+      const usableCarriageW = Math.max(polPairCfg.usableCarriageMin, sideMaxLat - sideMinLat);
+      const minCenterGap = Math.min(usableCarriageW * polPairCfg.minCenterGapRatio, polPairCfg.minCenterGapMax);
       for (let j = 0; j < this.police.length; j++) {
         if (i === j || !this.police[j].active) continue;
         const other = this.police[j];
         const dsOther = this.signedTrackDelta(pWrappedPre, this.track.wrapS(other.s));
-        if (Math.abs(dsOther) < 12.0) {
+        if (Math.abs(dsOther) < polPairCfg.steerLongDist) {
           const curDiff = desiredLat - other.lateral;
           if (Math.abs(curDiff) < minCenterGap) {
             const sepDir =
@@ -5160,8 +5705,14 @@ export class MotoFugaGame {
                 : 1;
             desiredLat = Math.max(sideMinLat, Math.min(sideMaxLat, other.lateral + sepDir * minCenterGap));
             // If road edge prevents full lateral gap, stagger longitudinally so they never form an impassable wall
-            if (Math.abs(desiredLat - other.lateral) < minCenterGap - 0.35 && dsOther <= 0.5) {
-              targetSpeed = Math.min(targetSpeed, Math.max(16, other.speed - 6.5));
+            if (
+              Math.abs(desiredLat - other.lateral) < minCenterGap - polPairCfg.steerMarginTol &&
+              dsOther <= polPairCfg.steerStaggerRelS
+            ) {
+              targetSpeed = Math.min(
+                targetSpeed,
+                Math.max(polPairCfg.steerMinSpeed, other.speed - polPairCfg.steerSpeedDrop)
+              );
             }
           }
         }
@@ -5169,24 +5720,27 @@ export class MotoFugaGame {
 
       const prevPolS = p.s;
       const prevPolLat = p.lateral;
-      const accelLerpRate = p.state === 'chasing' ? 3.2 + aggressiveness * 1.4 : 2.9;
+      const accelLerpRate =
+        p.state === 'chasing'
+          ? polPursuitCfg.accelLerpChasingBase + aggressiveness * polPursuitCfg.accelLerpChasingAggr
+          : polPursuitCfg.accelLerpOther;
       p.speed += (targetSpeed - p.speed) * Math.min(1, dt * accelLerpRate);
       p.s += p.speed * dt;
 
       // Continuous acceleration- and speed-limited lateral movement (zero teleport/snapping)
-      const airLatMult = p.airborne ? 0.28 : 1.0;
+      const airLatMult = p.airborne ? polLatCfg.airLatSpeedMult : 1.0;
       const latDiff = desiredLat - p.lateral;
       const targetPolLatVel = Math.max(
         -maxLatSpeed * airLatMult,
         Math.min(maxLatSpeed * airLatMult, latDiff * latResponsiveness)
       );
-      const maxDeltaVel = maxLatAccel * (p.airborne ? 0.35 : 1.0) * dt;
+      const maxDeltaVel = maxLatAccel * (p.airborne ? polLatCfg.airLatAccelMult : 1.0) * dt;
       const velDiff = targetPolLatVel - p.latVel;
       p.latVel += Math.max(-maxDeltaVel, Math.min(maxDeltaVel, velDiff));
       p.lateral += p.latVel * dt;
       p.lateral = Math.max(physMinLat, Math.min(physMaxLat, p.lateral));
       if ((p.lateral <= physMinLat + 0.001 && p.latVel < 0) || (p.lateral >= physMaxLat - 0.001 && p.latVel > 0)) {
-        p.latVel *= 0.2;
+        p.latVel *= polLatCfg.edgeLatVelDamp;
       }
 
       // Smoothly update committedSide only once cruiser has actually crossed center and settled on targetSide
@@ -5197,9 +5751,12 @@ export class MotoFugaGame {
       }
 
       // Smooth visual yaw aligned continuously to lateral velocity (no sudden frame-to-frame snap)
-      const speedForYaw = Math.max(18, p.speed);
-      const targetVisualYaw = Math.max(-0.2, Math.min(0.2, -Math.atan2(p.latVel, speedForYaw) * 1.45));
-      p.visualYaw += (targetVisualYaw - p.visualYaw) * Math.min(1, dt * 8.5);
+      const speedForYaw = Math.max(polLatCfg.yawMinSpeed, p.speed);
+      const targetVisualYaw = Math.max(
+        -polLatCfg.yawMax,
+        Math.min(polLatCfg.yawMax, -Math.atan2(p.latVel, speedForYaw) * polLatCfg.yawScale)
+      );
+      p.visualYaw += (targetVisualYaw - p.visualYaw) * Math.min(1, dt * polLatCfg.yawLerpRate);
 
       // Shared solid traffic / misaligned ramp-truck collision resolver (prevents clipping + applies stun & callout)
       const resolvePoliceTrafficImpact = (
@@ -5213,8 +5770,8 @@ export class MotoFugaGame {
         const absDsObs = Math.abs(dsObs);
         const dlObs = p.lateral - obsLat;
         const absDlObs = Math.abs(dlObs);
-        const combinedHalfL = obsHalfL + POLICE_HALF_L;
-        const combinedHalfW = obsHalfW + POLICE_HALF_W;
+        const combinedHalfL = obsHalfL + POLICE_BALANCE.collider.halfLength;
+        const combinedHalfW = obsHalfW + POLICE_BALANCE.collider.halfWidth;
         if (absDsObs >= combinedHalfL || absDlObs >= combinedHalfW) return false;
 
         const penW = combinedHalfW - absDlObs;
@@ -5224,35 +5781,38 @@ export class MotoFugaGame {
         const pushS = dsObs >= 0 ? 1 : -1;
 
         // Solid physical separation (always enforced so police never clips through vehicles)
-        if (penW <= penL * 0.9) {
+        if (penW <= penL * polTrafficCfg.penRatio) {
           p.lateral = Math.max(
             physMinLat,
-            Math.min(physMaxLat, obsLat + pushLat * (combinedHalfW + 0.12))
+            Math.min(physMaxLat, obsLat + pushLat * (combinedHalfW + polTrafficCfg.latSepPad))
           );
           if (Math.abs(p.lateral - obsLat) < combinedHalfW - 0.05) {
-            p.s += pushS * (penL + 0.3);
+            p.s += pushS * (penL + polTrafficCfg.lonSepPad);
           }
         } else {
-          p.s += pushS * (penL + 0.25);
-          p.lateral = Math.max(physMinLat, Math.min(physMaxLat, p.lateral + pushLat * 0.45));
+          p.s += pushS * (penL + polTrafficCfg.lonSepPadAlt);
+          p.lateral = Math.max(
+            physMinLat,
+            Math.min(physMaxLat, p.lateral + pushLat * polTrafficCfg.latNudgeAlt)
+          );
         }
 
         if (p.stunTimer <= 0) {
-          p.latVel = pushLat * 2.8;
+          p.latVel = pushLat * polTrafficCfg.impactLatVel;
           p.targetLaneLat = Math.max(sideMinLat, Math.min(sideMaxLat, p.lateral));
-          p.speed = Math.max(14, p.speed * 0.46);
+          p.speed = Math.max(polTrafficCfg.minSpeed, p.speed * polTrafficCfg.speedMult);
           if (pushS < 0) {
-            p.s -= 1.2;
+            p.s -= polTrafficCfg.backPushS;
           }
           if (p.state === 'attacking') p.state = 'chasing';
           p.attackPhase = 'none';
           p.telegraphTimer = 0;
-          p.stunTimer = 1.35;
-          p.obstacleDelayTimer = 6.5;
-          p.ramCooldown = Math.max(p.ramCooldown, 2.0);
+          p.stunTimer = polTrafficCfg.stunSec;
+          p.obstacleDelayTimer = polTrafficCfg.obstacleDelaySec;
+          p.ramCooldown = Math.max(p.ramCooldown, polTrafficCfg.ramCooldownMinSec);
 
           // Impact sparks at contact point (reusing tmpSample & tmpVec, zero allocation)
-          const impactS = p.s - pushS * (POLICE_HALF_L * 0.5);
+          const impactS = p.s - pushS * (POLICE_BALANCE.collider.halfLength * 0.5);
           const impactLat = (p.lateral + obsLat) * 0.5;
           const impSample = this.track.sample(impactS, this.tmpSample);
           this.tmpVec
@@ -5261,20 +5821,20 @@ export class MotoFugaGame {
             .addScaledVector(impSample.up, 0.65);
           this.emitSparks(this.tmpVec, 14, 8);
 
-          if (absDist < 28) {
-            this.pShake = Math.max(this.pShake, 0.22);
+          if (absDist < polTrafficCfg.shakeDist) {
+            this.pShake = Math.max(this.pShake, polTrafficCfg.shakeMag);
           }
-          if (absDist < 65) {
+          if (absDist < polTrafficCfg.audioDist) {
             this.audio.playBounce();
-            this.pScore += 150;
+            this.pScore += polTrafficCfg.scoreBonus;
             if (p.trafficCalloutCooldown <= 0) {
               this.callbacks.onCallout('VIATURA COLIDIU NO TRÂNSITO!', 'cyan');
-              p.trafficCalloutCooldown = 3.0;
+              p.trafficCalloutCooldown = polTrafficCfg.calloutCooldownSec;
             }
           }
         } else {
-          p.speed = Math.min(p.speed, 18);
-          p.latVel *= 0.4;
+          p.speed = Math.min(p.speed, polTrafficCfg.stunnedMaxSpeed);
+          p.latVel *= polTrafficCfg.stunnedLatVelDamp;
         }
         return true;
       };
@@ -5290,12 +5850,12 @@ export class MotoFugaGame {
         const absDlRm = Math.abs(dlRm);
         const rampHalfL = rm.length * 0.5;
         const rampHalfW = rm.width * 0.5;
-        const alignedHalfW = rm.width * 0.48;
+        const alignedHalfW = rm.width * polRampCfg.alignedWidthMult;
 
         if (p.airborne) {
           // Ignore horizontal collision with the ramp currently being jumped
           if (rmIdx === p.jumpingRampIdx) continue;
-          if (Math.abs(dsRm) <= rm.length * 0.52 && absDlRm <= alignedHalfW) {
+          if (Math.abs(dsRm) <= rm.length * polRampCfg.airDeckLengthMult && absDlRm <= alignedHalfW) {
             const u = Math.max(0, Math.min(1, (dsRm + rampHalfL) / rm.length));
             polRampFloor = Math.max(polRampFloor, u * rm.height);
           }
@@ -5310,17 +5870,18 @@ export class MotoFugaGame {
         const alignedOnDeck =
           canUseRamp &&
           absDlRm <= alignedHalfW &&
-          dsRm >= -rm.length * 0.52 &&
-          dsRm <= rm.length * 0.55 &&
-          (p.height >= u * rm.height - 1.15 || dsRm <= -rm.length * 0.10);
+          dsRm >= rm.length * polRampCfg.deckStartMult &&
+          dsRm <= rm.length * polRampCfg.deckEndMult &&
+          (p.height >= u * rm.height - polRampCfg.deckHeightTol ||
+            dsRm <= rm.length * polRampCfg.rearApproachCutMult);
 
         if (alignedOnDeck) {
           polRampFloor = Math.max(polRampFloor, u * rm.height);
           polRampSlopePitch = Math.atan2(rm.height, rm.length);
 
-          let shouldLaunch = u > 0.78;
-          if (!shouldLaunch && p.speed > 18) {
-            const launchS = this.track.wrapS(rm.s + rm.length * 0.36);
+          let shouldLaunch = u > polRampCfg.launchU;
+          if (!shouldLaunch && p.speed > polRampCfg.launchMinSpeed) {
+            const launchS = this.track.wrapS(rm.s + rm.length * polRampCfg.sweepLaunchOffsetMult);
             if (
               this.sweepTrackBox(
                 prevPolS,
@@ -5329,7 +5890,7 @@ export class MotoFugaGame {
                 p.lateral,
                 launchS,
                 rm.lateral,
-                rm.length * 0.22,
+                rm.length * polRampCfg.sweepLaunchHalfLMult,
                 alignedHalfW
               )
             ) {
@@ -5337,21 +5898,31 @@ export class MotoFugaGame {
             }
           }
 
-          if (shouldLaunch && p.speed > 18) {
+          if (shouldLaunch && p.speed > polRampCfg.launchMinSpeed) {
             p.airborne = true;
-            p.height = Math.max(p.height, rm.height * 0.92);
-            p.vy = Math.max(9.6, p.speed * 0.23);
-            p.airPitch = 0.26;
-            p.speed = Math.min(tierCatchupCap + 6, p.speed + 5.5);
-            p.rampCooldown = 2.6;
+            p.height = Math.max(p.height, rm.height * polRampCfg.launchHeightMult);
+            p.vy = Math.max(polRampCfg.launchVyMin, p.speed * polRampCfg.launchVySpeedMult);
+            p.airPitch = polRampCfg.launchAirPitch;
+            p.speed = Math.min(
+              tierCatchupCap + polRampCfg.launchCapBonus,
+              p.speed + polRampCfg.launchSpeedBonus
+            );
+            p.rampCooldown = polRampCfg.cooldownSec;
             p.jumpingRampIdx = rmIdx;
           }
         } else {
           // Do not false-crash when approaching the rear ramp entry cleanly aligned from behind
           const approachingRearAligned =
-            canUseRamp && absDlRm <= alignedHalfW && dsRm < -rm.length * 0.10;
+            canUseRamp && absDlRm <= alignedHalfW && dsRm < rm.length * polRampCfg.rearApproachCutMult;
           if (!approachingRearAligned && rmIdx !== p.jumpingRampIdx) {
-            if (resolvePoliceTrafficImpact(rm.s, rm.lateral, rampHalfL * 0.92, rampHalfW * 0.96)) {
+            if (
+              resolvePoliceTrafficImpact(
+                rm.s,
+                rm.lateral,
+                rampHalfL * polRampCfg.misalignedHalfLMult,
+                rampHalfW * polRampCfg.misalignedHalfWMult
+              )
+            ) {
               pWrapped = this.track.wrapS(p.s);
               break;
             }
@@ -5361,10 +5932,13 @@ export class MotoFugaGame {
 
       // Vertical aerial gravity & smooth landing for PoliceAgent (same 22.0 gravity as player/rivals)
       if (p.airborne) {
-        p.vy -= 22.0 * dt;
+        p.vy -= polRampCfg.gravity * dt;
         p.height += p.vy * dt;
-        const targetAirPitch = Math.max(-0.22, Math.min(0.32, p.vy * 0.026));
-        p.airPitch += (targetAirPitch - p.airPitch) * Math.min(1, dt * 6.5);
+        const targetAirPitch = Math.max(
+          polRampCfg.airPitchMin,
+          Math.min(polRampCfg.airPitchMax, p.vy * polRampCfg.airPitchVyMult)
+        );
+        p.airPitch += (targetAirPitch - p.airPitch) * Math.min(1, dt * polRampCfg.airPitchLerp);
 
         if (p.height <= polRampFloor) {
           p.height = polRampFloor;
@@ -5380,16 +5954,16 @@ export class MotoFugaGame {
           this.emitSparks(this.tmpVec, 5, 4.5);
         }
       } else {
-        p.height += (polRampFloor - p.height) * Math.min(1, dt * 18);
+        p.height += (polRampFloor - p.height) * Math.min(1, dt * polRampCfg.groundHeightLerp);
         if (polRampFloor === 0 && p.height < 0.01) {
           p.height = 0;
         }
-        p.airPitch += (polRampSlopePitch - p.airPitch) * Math.min(1, dt * 12);
+        p.airPitch += (polRampSlopePitch - p.airPitch) * Math.min(1, dt * polRampCfg.groundPitchLerp);
       }
 
       // 2. Police vs Civilian Traffic solid collisions (cars & box trucks using real hitboxes)
       for (const t of this.traffic) {
-        if (p.airborne && p.height >= t.height + 0.25) continue;
+        if (p.airborne && p.height >= t.height + polTrafficCfg.airborneClearHeightPad) continue;
         if (resolvePoliceTrafficImpact(t.s, t.lateral, t.halfLength, t.halfWidth)) {
           pWrapped = this.track.wrapS(p.s);
           break;
@@ -5397,34 +5971,34 @@ export class MotoFugaGame {
       }
 
       // Police vs Rival Racers collisions (deflects/slows police and bumps rival)
-      if (p.stunTimer <= 0 && (!p.airborne || p.height < 1.45)) {
+      if (p.stunTimer <= 0 && (!p.airborne || p.height < polRivalCfg.maxHeight)) {
         for (const r of this.rivals) {
-          if (r.height >= 1.45) continue;
+          if (r.height >= polRivalCfg.maxHeight) continue;
           const dsR = Math.abs(this.signedTrackDelta(pWrapped, this.track.wrapS(r.s)));
           const dlR = Math.abs(p.lateral - r.lateral);
-          if (dsR < 3.2 && dlR < 1.85) {
+          if (dsR < polRivalCfg.hitDistS && dlR < polRivalCfg.hitDistLat) {
             const push = r.lateral >= p.lateral ? 1 : -1;
-            const rMin = this.track.getMedianHalfWidthAt(r.s) + 1.6;
-            const rMax = Math.max(rMin + 1.0, this.track.getRoadHalfWidthAt(r.s) - 1.6);
-            r.lateral = Math.max(rMin, Math.min(rMax, r.lateral + push * 1.35));
+            const rMin = this.track.getMedianHalfWidthAt(r.s) + rSteerCfg.medianEdgePad;
+            const rMax = Math.max(rMin + 1.0, this.track.getRoadHalfWidthAt(r.s) - rSteerCfg.roadOuterPad);
+            r.lateral = Math.max(rMin, Math.min(rMax, r.lateral + push * polRivalCfg.rivalPushLat));
             r.lateralNorm = this.track.lateralToNormalized(r.s, r.lateral);
-            r.speed *= 0.88;
-            p.lateral = Math.max(physMinLat, Math.min(physMaxLat, p.lateral - push * 0.9));
-            p.latVel = -push * 2.4;
+            r.speed *= polRivalCfg.rivalSpeedMult;
+            p.lateral = Math.max(physMinLat, Math.min(physMaxLat, p.lateral - push * polRivalCfg.policePushLat));
+            p.latVel = -push * polRivalCfg.policeLatVel;
             p.targetLaneLat = Math.max(sideMinLat, Math.min(sideMaxLat, p.lateral));
-            p.speed = Math.max(18, p.speed * 0.62);
-            p.stunTimer = 1.1;
-            p.obstacleDelayTimer = 5.0;
-            p.ramCooldown = Math.max(p.ramCooldown, 1.8);
+            p.speed = Math.max(polRivalCfg.policeMinSpeed, p.speed * polRivalCfg.policeSpeedMult);
+            p.stunTimer = polRivalCfg.stunSec;
+            p.obstacleDelayTimer = polRivalCfg.obstacleDelaySec;
+            p.ramCooldown = Math.max(p.ramCooldown, polRivalCfg.ramCooldownMinSec);
             if (p.state === 'attacking') p.state = 'chasing';
             p.attackPhase = 'none';
             p.telegraphTimer = 0;
             this.emitSparks(p.mesh.position, 10, 7);
-            if (absDist < 55) {
+            if (absDist < polRivalCfg.audioDist) {
               this.audio.playBounce();
               if (this.policeCalloutCooldown <= 0) {
                 this.callbacks.onCallout('VIATURA COLIDIU COM RIVAL!', 'cyan');
-                this.policeCalloutCooldown = 2.2;
+                this.policeCalloutCooldown = polRivalCfg.calloutCooldownSec;
               }
             }
             break;
@@ -5433,7 +6007,7 @@ export class MotoFugaGame {
       }
 
       // 3. Solid Player <-> Police Collision (any solid contact = ram + takedown on 3rd hit)
-      if (Math.abs(this.pHeight - p.height) < 1.65) {
+      if (Math.abs(this.pHeight - p.height) < POLICE_BALANCE.collider.maxHeightDiff) {
         const dsPlayer = this.signedTrackDelta(wrappedPlayerS, this.track.wrapS(p.s));
         const absDsPol = Math.abs(dsPlayer);
         const dlPol = this.pLateral - p.lateral;
@@ -5450,17 +6024,19 @@ export class MotoFugaGame {
             if (penW <= penL) {
               p.lateral = Math.max(
                 physMinLat,
-                Math.min(physMaxLat, this.pLateral + sepDir * (POLICE_SOLID_HALF_W + 0.35))
+                Math.min(physMaxLat, this.pLateral + sepDir * (POLICE_SOLID_HALF_W + polCombatCfg.invulnSepPad))
               );
               p.holdLaneLat = p.lateral;
               p.targetLaneLat = p.lateral;
               p.latVel = 0;
             } else {
-              p.s = this.pS - (dsPlayer >= 0 ? 1 : -1) * (POLICE_SOLID_HALF_L + 0.35);
+              p.s = this.pS - (dsPlayer >= 0 ? 1 : -1) * (POLICE_SOLID_HALF_L + polCombatCfg.invulnSepPad);
             }
           } else {
             // Solid physical resolution (never pass through the police car model)
-            const lateralImpact = penW <= penL * 0.85 || absDlPol > 0.65;
+            const lateralImpact =
+              penW <= penL * polCombatCfg.lateralImpactPenRatio ||
+              absDlPol > polCombatCfg.lateralImpactAbsDl;
             const pushDir =
               Math.abs(dlPol) > 0.08
                 ? Math.sign(dlPol)
@@ -5470,8 +6046,8 @@ export class MotoFugaGame {
 
             if (lateralImpact) {
               // Separate player outside the cruiser's real width, clamped to continuous road/median bounds
-              const playerRoadLimit = Math.max(2.5, pPolRoadHalfW - 1.2);
-              let nextPlayerLat = p.lateral + pushDir * (POLICE_SOLID_HALF_W + 0.08);
+              const playerRoadLimit = Math.max(polLaneCfg.roadOuterMin, pPolRoadHalfW - polCombatCfg.playerRoadMargin);
+              let nextPlayerLat = p.lateral + pushDir * (POLICE_SOLID_HALF_W + polCombatCfg.solidSepPad);
               nextPlayerLat = Math.max(-playerRoadLimit, Math.min(playerRoadLimit, nextPlayerLat));
               if (medianBound > 0 && !this.track.isMedianGap(this.pS) && Math.abs(nextPlayerLat) < medianBound) {
                 nextPlayerLat = nextPlayerLat >= 0 ? medianBound : -medianBound;
@@ -5480,23 +6056,31 @@ export class MotoFugaGame {
               // If player was pinned against wall/median, push cruiser out the remaining distance so models never overlap
               const remainingDl = Math.abs(this.pLateral - p.lateral);
               if (remainingDl < POLICE_SOLID_HALF_W + 0.04) {
-                const shortfall = POLICE_SOLID_HALF_W + 0.08 - remainingDl;
+                const shortfall = POLICE_SOLID_HALF_W + polCombatCfg.solidSepPad - remainingDl;
                 p.lateral = Math.max(physMinLat, Math.min(physMaxLat, p.lateral - pushDir * shortfall));
               }
-              p.latVel = -pushDir * 2.2;
-              this.pLatVel = pushDir * Math.max(Math.abs(this.pLatVel) * 0.55, 6.4);
+              p.latVel = -pushDir * polCombatCfg.lateralPoliceLatVel;
+              this.pLatVel =
+                pushDir *
+                Math.max(Math.abs(this.pLatVel) * polCombatCfg.lateralPlayerLatVelKeep, polCombatCfg.lateralPlayerLatVelMin);
             } else {
               // Longitudinal bumper separation + momentum exchange
               const pushS = dsPlayer >= 0 ? 1 : -1;
-              this.pS = p.s + pushS * (POLICE_SOLID_HALF_L + 0.08);
+              this.pS = p.s + pushS * (POLICE_SOLID_HALF_L + polCombatCfg.solidSepPad);
               if (pushS < 0) {
                 // Player ran into rear of police car
-                this.pSpeed = Math.min(this.pSpeed, Math.max(12, p.speed * 0.86));
-                p.speed = Math.max(p.speed, this.pSpeed + 2.5);
+                this.pSpeed = Math.min(
+                  this.pSpeed,
+                  Math.max(polCombatCfg.rearHitPlayerMinSpeed, p.speed * polCombatCfg.rearHitPlayerSpeedMult)
+                );
+                p.speed = Math.max(p.speed, this.pSpeed + polCombatCfg.rearHitPoliceBonus);
               } else {
                 // Police car bumped rear of player
-                this.pSpeed = Math.max(this.pSpeed, p.speed * 0.92);
-                p.speed = Math.min(p.speed, Math.max(14, this.pSpeed * 0.82));
+                this.pSpeed = Math.max(this.pSpeed, p.speed * polCombatCfg.bumpedPlayerSpeedMult);
+                p.speed = Math.min(
+                  p.speed,
+                  Math.max(polCombatCfg.bumpedPoliceMinSpeed, this.pSpeed * polCombatCfg.bumpedPoliceSpeedMult)
+                );
               }
             }
 
@@ -5504,23 +6088,26 @@ export class MotoFugaGame {
             if (
               (p.state === 'chasing' || p.state === 'attacking') &&
               p.stunTimer <= 0 &&
-              p.height < 1.35 &&
+              p.height < polCombatCfg.ramMaxPoliceHeight &&
               this.pCrashCalmTimer <= 0 &&
               p.contactHitCooldown <= 0
             ) {
               this.policeHits++;
-              this.policeHitResetTimer = 16.0;
-              p.contactHitCooldown = 1.1;
+              this.policeHitResetTimer = polCombatCfg.hitResetTimeSec;
+              p.contactHitCooldown = polCombatCfg.contactHitCooldownSec;
               p.evadeProgressTimer = 0;
 
-              if (this.policeHits >= POLICE_HITS_TO_TAKEDOWN) {
+              if (this.policeHits >= POLICE_BALANCE.hitsToTakedown) {
                 // 3rd Contact: Heavy Takedown! Reset wanted to 0, end active pursuit, hit-stop + red flash + real time loss
                 this.policeHits = 0;
                 this.policeHitResetTimer = 0;
                 this.pWanted = 0;
                 this.pWantedDecayDelay = 0;
-                this.policeEvadeCooldown = Math.max(this.policeEvadeCooldown, 6.0);
-                this.policeSpawnTimer = Math.max(this.policeSpawnTimer, 6.0);
+                this.policeEvadeCooldown = Math.max(
+                  this.policeEvadeCooldown,
+                  polTakedown.respawnCooldownSec
+                );
+                this.policeSpawnTimer = Math.max(this.policeSpawnTimer, polTakedown.respawnCooldownSec);
                 this.pWobbleTimer = 0;
                 this.pTurbo = 0;
                 this.pNitroMode = 'none';
@@ -5533,27 +6120,35 @@ export class MotoFugaGame {
                 this.heliSpotMode = 'searching';
                 this.heliTargetKind = 'none';
                 this.heliTargetRivalIdx = -1;
-                this.heliSpotTimer = 4.5 + Math.random() * 1.0;
+                this.heliSpotTimer = heliSpotCfg.breatherMinSec + Math.random() * heliSpotCfg.breatherSpanSec;
 
                 // Reposition rider further back in a clear right-carriageway lane
-                this.pS = Math.max(0, this.pS - 18);
+                this.pS = Math.max(0, this.pS - polTakedown.playerBackOffsetS);
                 const respWrappedS = this.track.wrapS(this.pS);
                 const respCenter = this.track.getCarriagewayCenterAt(this.pS);
                 const respRoadHalfW = this.track.getRoadHalfWidthAt(this.pS);
                 const respMedHalfW = this.track.getMedianHalfWidthAt(this.pS);
-                const respMinL = respMedHalfW + 2.2;
-                const respMaxL = Math.max(respMinL + 0.5, respRoadHalfW - 2.2);
+                const respMinL = respMedHalfW + polTakedown.respawnLaneMargin;
+                const respMaxL = Math.max(respMinL + 0.5, respRoadHalfW - polTakedown.respawnLaneMargin);
                 let bestLat = respCenter;
                 let bestClearance = -1;
                 for (let c = 0; c < 3; c++) {
                   const candLat = Math.max(
                     respMinL,
-                    Math.min(respMaxL, respCenter + (c === 0 ? 0 : c === 1 ? -3.0 : 3.0))
+                    Math.min(
+                      respMaxL,
+                      respCenter +
+                        (c === 0
+                          ? 0
+                          : c === 1
+                          ? -polTakedown.respawnLaneProbeOffset
+                          : polTakedown.respawnLaneProbeOffset)
+                    )
                   );
                   let minDist = 999;
                   for (const t of this.traffic) {
                     const dsT = Math.abs(this.signedTrackDelta(respWrappedS, t.s));
-                    if (dsT < 20) {
+                    if (dsT < polTakedown.respawnTrafficCheckDist) {
                       const dLat = Math.abs(candLat - t.lateral);
                       if (dLat < minDist) minDist = dLat;
                     }
@@ -5564,13 +6159,13 @@ export class MotoFugaGame {
                   }
                 }
 
-                this.triggerDirectCrash('DERRUBADO!', 2.8, 'takedown', bestLat);
-                this.pSpeed = 8;
-                this.pInvuln = 2.2;
-                this.pHitStopTimer = 0.15;
-                this.pCrashGlitchTimer = 0.28;
-                this.pCrashRecoveryTimer = 1.55;
-                this.pShake = 1.65;
+                this.triggerDirectCrash('DERRUBADO!', polTakedown.calmDurationSec, 'takedown', bestLat);
+                this.pSpeed = polTakedown.respawnSpeed;
+                this.pInvuln = polTakedown.invulnSec;
+                this.pHitStopTimer = polTakedown.hitStopSec;
+                this.pCrashGlitchTimer = polTakedown.crashGlitchSec;
+                this.pCrashRecoveryTimer = polTakedown.crashRecoverySec;
+                this.pShake = polTakedown.shake;
 
                 // End active pursuit: all active cruisers retreat smoothly behind player and deactivate
                 let polIdx = 0;
@@ -5591,13 +6186,13 @@ export class MotoFugaGame {
                   pol.sideLockTimer = 0;
                   pol.pendingPlayerSide = 0;
                   pol.laneAdjustCooldown = 0;
-                  pol.ramCooldown = 4.0;
-                  pol.contactHitCooldown = 2.0;
+                  pol.ramCooldown = polTakedown.retreatRamCooldownSec;
+                  pol.contactHitCooldown = polTakedown.retreatContactCooldownSec;
                   pol.latVel = 0;
-                  pol.speed = 12;
+                  pol.speed = polTakedown.retreatSpeed;
                   // Place safely behind the respawned player so there is zero respawn hit-loop
-                  const safeBackDist = 26 + polIdx * 10;
-                  if (pol.s > this.pS - safeBackDist || pol.s < this.pS - 65) {
+                  const safeBackDist = polTakedown.retreatBackBase + polIdx * polTakedown.retreatBackStep;
+                  if (pol.s > this.pS - safeBackDist || pol.s < this.pS - polTakedown.retreatBackMax) {
                     pol.s = this.pS - safeBackDist;
                   }
                   pol.holdLaneLat = pol.lateral;
@@ -5611,34 +6206,44 @@ export class MotoFugaGame {
                 break;
               } else {
                 // Contacts 1 & 2: solid lateral push, sparks, screen shake, cancel nitro & zero pTurbo, brief wobble
-                this.pLatVel = pushDir * (9.5 + aggressiveness * 2.5);
-                this.pSpeed *= 0.84;
+                this.cancelWheelieOnExternalImpact();
+                this.pLatVel = pushDir * (polRamHit.pushLatVelBase + aggressiveness * polRamHit.pushLatVelAggr);
+                this.pSpeed *= polRamHit.playerSpeedMult;
                 this.pNitroMode = 'none';
                 this.pTurboActive = false;
                 this.nitroBurstTimer = 0;
                 this.pTurbo = 0;
-                this.pWobbleTimer = 1.25;
+                this.pWobbleTimer = polRamHit.wobbleDurationSec;
                 this.pWobbleDir = pushDir;
-                this.pShake = Math.max(this.pShake, 0.58);
+                this.pShake = Math.max(this.pShake, polRamHit.shake);
                 p.ramCooldown = tierAttackIntervalMin + Math.random() * tierAttackIntervalSpan;
-                p.sideLockTimer = Math.max(p.sideLockTimer, 1.5 + Math.random() * 0.7);
+                p.sideLockTimer = Math.max(
+                  p.sideLockTimer,
+                  polLaneCfg.sideLockMinSec + Math.random() * polLaneCfg.sideLockSpanSec
+                );
                 p.state = 'attacking';
                 p.attackPhase = 'recover';
-                p.attackTimer = 0.72;
-                p.speed = Math.min(p.speed, Math.max(18, this.pSpeed - 4.0));
+                p.attackTimer = polPursuitCfg.recoverDurationSec;
+                p.speed = Math.min(
+                  p.speed,
+                  Math.max(polRamHit.policeRecoverMinSpeed, this.pSpeed - polRamHit.policeRecoverSpeedOffset)
+                );
                 this.audio.playGraze();
                 this.emitSparks(this.playerRoot.position, 12, 7.5);
-                this.callbacks.onCallout(`INVESTIDA! (${this.policeHits}/${POLICE_HITS_TO_TAKEDOWN})`, 'warn');
+                this.callbacks.onCallout(
+                  `INVESTIDA! (${this.policeHits}/${POLICE_BALANCE.hitsToTakedown})`,
+                  'warn'
+                );
                 if (navigator.vibrate) navigator.vibrate(25);
               }
             } else {
               // Normal solid body bump (during brief contact cooldown or while cruiser is stunned): physical bounce without extra ram hit
-              this.pSpeed *= 0.96;
-              this.pShake = Math.max(this.pShake, 0.24);
+              this.pSpeed *= polCombatCfg.softBump.playerSpeedMult;
+              this.pShake = Math.max(this.pShake, polCombatCfg.softBump.shake);
               this.emitSparks(this.playerRoot.position, 6, 5);
               if (this.pBounceCooldown <= 0) {
                 this.audio.playBounce();
-                this.pBounceCooldown = 0.24;
+                this.pBounceCooldown = polCombatCfg.softBump.bounceCooldownSec;
               }
             }
           }
@@ -5649,8 +6254,8 @@ export class MotoFugaGame {
     }
 
     // Physical Police <-> Police separation pass (prevents model clipping/stacking on all road widths)
-    const POLICE_PAIR_MIN_L = 5.4;
-    const POLICE_PAIR_MIN_W = 2.75;
+    const POLICE_PAIR_MIN_L = polPairCfg.physMinL;
+    const POLICE_PAIR_MIN_W = polPairCfg.physMinW;
     for (let i = 0; i < this.police.length; i++) {
       const a = this.police[i];
       if (!a.active) continue;
@@ -5665,30 +6270,30 @@ export class MotoFugaGame {
           const roadHalfA = this.track.getRoadHalfWidthAt(a.s);
           const medHalfA = this.track.getMedianHalfWidthAt(a.s);
           const leftA = a.lateral < 0;
-          const minA = leftA ? -(roadHalfA - 2.1) : medHalfA + 2.1;
-          const maxA = leftA ? -(medHalfA + 2.1) : roadHalfA - 2.1;
+          const minA = leftA ? -(roadHalfA - polLaneCfg.roadOuterMargin) : medHalfA + polLaneCfg.medianSafeMarginOffset;
+          const maxA = leftA ? -(medHalfA + polLaneCfg.medianSafeMarginOffset) : roadHalfA - polLaneCfg.roadOuterMargin;
 
           const roadHalfB = this.track.getRoadHalfWidthAt(b.s);
           const medHalfB = this.track.getMedianHalfWidthAt(b.s);
           const leftB = b.lateral < 0;
-          const minB = leftB ? -(roadHalfB - 2.1) : medHalfB + 2.1;
-          const maxB = leftB ? -(medHalfB + 2.1) : roadHalfB - 2.1;
+          const minB = leftB ? -(roadHalfB - polLaneCfg.roadOuterMargin) : medHalfB + polLaneCfg.medianSafeMarginOffset;
+          const maxB = leftB ? -(medHalfB + polLaneCfg.medianSafeMarginOffset) : roadHalfB - polLaneCfg.roadOuterMargin;
 
           const pushLatDir =
             Math.abs(dlPair) > 0.08 ? Math.sign(dlPair) : a.attackSide !== b.attackSide ? a.attackSide : 1;
           const latOverlap = POLICE_PAIR_MIN_W - absDl;
-          a.lateral = Math.max(minA, Math.min(maxA, a.lateral + pushLatDir * (latOverlap * 0.5 + 0.05)));
-          b.lateral = Math.max(minB, Math.min(maxB, b.lateral - pushLatDir * (latOverlap * 0.5 + 0.05)));
+          a.lateral = Math.max(minA, Math.min(maxA, a.lateral + pushLatDir * (latOverlap * 0.5 + polPairCfg.physLatExtra)));
+          b.lateral = Math.max(minB, Math.min(maxB, b.lateral - pushLatDir * (latOverlap * 0.5 + polPairCfg.physLatExtra)));
 
           // If road boundary clamp prevented full lateral separation, stagger longitudinally in s
-          if (Math.abs(a.lateral - b.lateral) < POLICE_PAIR_MIN_W - 0.15) {
-            const lonPush = POLICE_PAIR_MIN_L - absDs + 0.25;
+          if (Math.abs(a.lateral - b.lateral) < POLICE_PAIR_MIN_W - polPairCfg.physLatTol) {
+            const lonPush = POLICE_PAIR_MIN_L - absDs + polPairCfg.physLonExtra;
             if (dsPair >= 0) {
               b.s -= lonPush;
-              b.speed = Math.min(b.speed, Math.max(14, a.speed - 3.0));
+              b.speed = Math.min(b.speed, Math.max(polPairCfg.physMinSpeed, a.speed - polPairCfg.physSpeedDrop));
             } else {
               a.s -= lonPush;
-              a.speed = Math.min(a.speed, Math.max(14, b.speed - 3.0));
+              a.speed = Math.min(a.speed, Math.max(polPairCfg.physMinSpeed, b.speed - polPairCfg.physSpeedDrop));
             }
           }
 
@@ -5700,7 +6305,13 @@ export class MotoFugaGame {
 
     // 10. Helicopter Spotlight Sweep / Target Lock & Parabolic Flares from Helicopter
     // Patrols, sweeps, and fires sporadic flares outside tunnels (including at pWanted === 0), scaling with pWanted & race progress
-    const tunnelInfo = this.track.queryTunnelAt(this.pS, 55);
+    const heliPatrolCfg = HELICOPTER_BALANCE.patrol;
+    const heliTargetCfg = HELICOPTER_BALANCE.targeting;
+    const heliFlareCfg = HELICOPTER_BALANCE.flare;
+    const heliPlayerHitCfg = HELICOPTER_BALANCE.playerImpact;
+    const heliRivalHitCfg = HELICOPTER_BALANCE.rivalImpact;
+
+    const tunnelInfo = this.track.queryTunnelAt(this.pS, heliPatrolCfg.tunnelQueryLookahead);
     this.playerInTunnel = tunnelInfo.inTunnel;
 
     const heliOutsideTunnel =
@@ -5709,27 +6320,34 @@ export class MotoFugaGame {
       this.heliTunnelState === 'pursuing' &&
       pSampleAfter.allowHelicopter &&
       !tunnelInfo.inTunnel &&
-      tunnelInfo.distToEntrance > 60;
+      tunnelInfo.distToEntrance > heliPatrolCfg.tunnelMinEntranceDistToFire;
 
-    const heliWantedNorm = Math.max(0, Math.min(1, this.pWanted / 100));
-    const heliIntensity = Math.max(0, Math.min(1, heliWantedNorm * 0.60 + raceProgressNorm * 0.40));
+    const heliWantedNorm = getWantedNorm(this.pWanted);
+    const heliIntensity = getHelicopterIntensity(heliWantedNorm, raceProgressNorm);
 
     if (!heliOutsideTunnel) {
       this.heliSpotMode = 'searching';
       this.heliTargetKind = 'none';
       this.heliTargetRivalIdx = -1;
-      this.heliSpotTimer = Math.max(this.heliSpotTimer, 1.2);
+      this.heliSpotTimer = Math.max(this.heliSpotTimer, heliPatrolCfg.tunnelBlockedTimerMinSec);
     } else if (this.heliSpotMode === 'searching') {
       // Smoothly sweep spotlight across track width scanning for player and nearby rivals
-      this.heliSpotSweepPhase += dt * 1.45;
-      const sweepS = this.pS + Math.max(4, this.heliPatrolOffset * 0.45 + 10);
+      this.heliSpotSweepPhase += dt * heliSpotCfg.sweepSpeedPlaying;
+      const sweepS =
+        this.pS +
+        Math.max(
+          heliSpotCfg.sweepOffsetMin,
+          this.heliPatrolOffset * heliSpotCfg.sweepOffsetPatrolMult + heliSpotCfg.sweepOffsetBase
+        );
       const sweepRoadHalfW = this.track.getRoadHalfWidthAt(sweepS);
-      const sweepLat = Math.sin(this.heliSpotSweepPhase) * (sweepRoadHalfW * 0.76);
-      this.heliSpotGroundS += (sweepS - this.heliSpotGroundS) * Math.min(1, dt * 6.0);
-      this.heliSpotGroundLat += (sweepLat - this.heliSpotGroundLat) * Math.min(1, dt * 6.0);
+      const sweepLat =
+        Math.sin(this.heliSpotSweepPhase) * (sweepRoadHalfW * heliSpotCfg.sweepWidthRoadHalfMultPlaying);
+      this.heliSpotGroundS += (sweepS - this.heliSpotGroundS) * Math.min(1, dt * heliSpotCfg.sweepGroundLerpPlaying);
+      this.heliSpotGroundLat +=
+        (sweepLat - this.heliSpotGroundLat) * Math.min(1, dt * heliSpotCfg.sweepGroundLerpPlaying);
 
       this.heliSpotTimer -= dt;
-      if (this.heliSpotTimer <= 0 && this.pSpeed > 18) {
+      if (this.heliSpotTimer <= 0 && this.pSpeed > heliSpotCfg.minPlayerSpeedToFire) {
         let hasFreeFlareSlot = false;
         for (let fi = 0; fi < this.flares.length; fi++) {
           if (!this.flares[fi].active) {
@@ -5739,17 +6357,16 @@ export class MotoFugaGame {
         }
         if (!hasFreeFlareSlot) {
           // Pool of 6 flares is full: reschedule check without allocating or cutting active flares
-          this.heliSpotTimer = 0.6;
+          this.heliSpotTimer = heliSpotCfg.poolFullRetrySec;
         } else {
           // Choose target: player probability scales from 0.45 (early race, wanted=0) to 0.90 (late race, high wanted)
-          const targetWeight = Math.max(0, Math.min(1, heliWantedNorm * 0.65 + raceProgressNorm * 0.35));
-          const playerTargetChance = 0.45 + (0.90 - 0.45) * targetWeight;
+          const playerTargetChance = getHelicopterPlayerTargetChance(heliWantedNorm, raceProgressNorm);
           let chosenRivalIdx = -1;
           let eligibleCount = 0;
           for (let ri = 0; ri < this.rivals.length; ri++) {
             const r = this.rivals[ri];
             const rRel = r.s - this.pS;
-            if (rRel > -22 && rRel < 52) {
+            if (rRel > heliTargetCfg.eligibleRivalRelSMin && rRel < heliTargetCfg.eligibleRivalRelSMax) {
               const rSeg = this.track.getSegmentAt(this.track.wrapS(r.s));
               if (rSeg.allowHelicopter && !rSeg.hasTunnel && rSeg.edgeType !== 'tunnel_wall') {
                 eligibleCount++;
@@ -5768,7 +6385,8 @@ export class MotoFugaGame {
             this.heliTargetRivalIdx = -1;
           }
           this.heliSpotMode = 'locking';
-          this.heliLockDuration = 0.74 + Math.random() * 0.24; // ~0.74..0.98s clear warning lock
+          this.heliLockDuration =
+            heliSpotCfg.lockDurationMinSec + Math.random() * heliSpotCfg.lockDurationSpanSec;
           this.heliSpotTimer = this.heliLockDuration;
         }
       }
@@ -5782,7 +6400,7 @@ export class MotoFugaGame {
         this.heliTargetRivalIdx < this.rivals.length
       ) {
         const tr = this.rivals[this.heliTargetRivalIdx];
-        if (Math.abs(tr.s - this.pS) < 75) {
+        if (Math.abs(tr.s - this.pS) < heliTargetCfg.lockedRivalMaxDist) {
           trackS = tr.s;
           trackLat = tr.lateral;
         } else {
@@ -5790,8 +6408,9 @@ export class MotoFugaGame {
           this.heliTargetRivalIdx = -1;
         }
       }
-      this.heliSpotGroundS += (trackS - this.heliSpotGroundS) * Math.min(1, dt * 10.5);
-      this.heliSpotGroundLat += (trackLat - this.heliSpotGroundLat) * Math.min(1, dt * 10.5);
+      this.heliSpotGroundS += (trackS - this.heliSpotGroundS) * Math.min(1, dt * heliSpotCfg.lockTrackLerpRate);
+      this.heliSpotGroundLat +=
+        (trackLat - this.heliSpotGroundLat) * Math.min(1, dt * heliSpotCfg.lockTrackLerpRate);
 
       this.heliSpotTimer -= dt;
       if (this.heliSpotTimer <= 0) {
@@ -5800,18 +6419,21 @@ export class MotoFugaGame {
         this.heliTargetKind = 'none';
         this.heliTargetRivalIdx = -1;
         if (launchResult === 'pool_full') {
-          this.heliSpotTimer = 0.6;
+          this.heliSpotTimer = heliSpotCfg.poolFullRetrySec;
         } else {
           // Scale flare interval smoothly from ~6.0s (heliIntensity=0) down to ~2.3s (heliIntensity=1), ±10%, floor 2.0s
-          const baseInterval = 6.0 - heliIntensity * 3.7;
-          const jitteredInterval = baseInterval * (0.90 + Math.random() * 0.20);
-          this.heliSpotTimer = Math.max(2.0, jitteredInterval);
+          const baseInterval =
+            heliSpotCfg.fireIntervalBaseSec - heliIntensity * heliSpotCfg.fireIntervalIntensityDropSec;
+          const jitteredInterval =
+            baseInterval *
+            (heliSpotCfg.fireIntervalJitterMin + Math.random() * heliSpotCfg.fireIntervalJitterSpan);
+          this.heliSpotTimer = Math.max(heliSpotCfg.fireIntervalMinSec, jitteredInterval);
         }
       }
     }
 
     // Update active parabolic & grounded flares
-    const FLARE_GRAVITY = 22.0;
+    const FLARE_GRAVITY = heliFlareCfg.gravity;
     for (const fl of this.flares) {
       if (!fl.active) continue;
       fl.life -= dt;
@@ -5834,7 +6456,7 @@ export class MotoFugaGame {
 
         fl.smokeTimer -= dt;
         if (fl.smokeTimer <= 0) {
-          fl.smokeTimer = 0.045;
+          fl.smokeTimer = heliFlareCfg.smokeIntervalFlightSec;
           this.emitFlareSmoke(fl.worldPos, 0.12);
         }
 
@@ -5852,13 +6474,13 @@ export class MotoFugaGame {
         // Burn on asphalt with rising smoke trail
         fl.smokeTimer -= dt;
         if (fl.smokeTimer <= 0) {
-          fl.smokeTimer = 0.095;
+          fl.smokeTimer = heliFlareCfg.smokeIntervalGroundSec;
           this.emitFlareSmoke(fl.worldPos, 0.62);
         }
       }
 
       const flWrappedS = this.track.wrapS(fl.targetS);
-      if (!fl.inFlight && this.signedTrackDelta(flWrappedS, wrappedS) < -26) {
+      if (!fl.inFlight && this.signedTrackDelta(flWrappedS, wrappedS) < heliFlareCfg.despawnBehindDist) {
         fl.active = false;
         fl.inFlight = false;
         fl.mesh.visible = false;
@@ -5867,25 +6489,29 @@ export class MotoFugaGame {
       }
 
       // Impact detection (grounded or right at touchdown)
-      const nearGround = !fl.inFlight || (fl.flightTime / fl.flightDuration > 0.85 && fl.y < 1.1);
+      const nearGround =
+        !fl.inFlight ||
+        (fl.flightTime / fl.flightDuration > heliFlareCfg.touchdownFlightFrac &&
+          fl.y < heliFlareCfg.touchdownMaxHeight);
       if (nearGround) {
         // 1. Player impact (-35% nitro, cancel active nitro, +11 wanted scaled by race progress, brief jolt/slowdown, cooldown)
-        if (this.pHeight < 1.35 && this.pInvuln <= 0 && this.pFlareCooldown <= 0) {
+        if (this.pHeight < heliPlayerHitCfg.maxHeight && this.pInvuln <= 0 && this.pFlareCooldown <= 0) {
           const ds = Math.abs(this.signedTrackDelta(wrappedS, flWrappedS));
           const dl = Math.abs(this.pLateral - fl.targetLat);
-          if (ds < 2.0 && dl < 1.65) {
+          if (ds < heliPlayerHitCfg.hitHalfS && dl < heliPlayerHitCfg.hitHalfLat) {
             fl.active = false;
             fl.inFlight = false;
             fl.mesh.visible = false;
             fl.warningMarker.visible = false;
+            this.cancelWheelieOnExternalImpact();
             this.pNitroMode = 'none';
             this.pTurboActive = false;
             this.nitroBurstTimer = 0;
-            this.pTurbo = Math.max(0, this.pTurbo - 35);
-            this.pSpeed *= 0.84;
-            this.pShake = Math.max(this.pShake, 0.52);
-            this.addWanted(11);
-            this.pFlareCooldown = 1.25;
+            this.pTurbo = Math.max(0, this.pTurbo - heliPlayerHitCfg.turboLoss);
+            this.pSpeed *= heliPlayerHitCfg.speedMult;
+            this.pShake = Math.max(this.pShake, heliPlayerHitCfg.shake);
+            this.addWanted(heliPlayerHitCfg.wantedGain);
+            this.pFlareCooldown = heliPlayerHitCfg.cooldownSec;
             this.audio.playGraze();
             this.emitSparks(this.playerRoot.position, 12, 8);
             this.callbacks.onCallout('SINALIZADOR! -35% NITRO', 'warn');
@@ -5896,21 +6522,21 @@ export class MotoFugaGame {
 
         // 2. Rival impact (brief slowdown + cut rival active nitro)
         for (const r of this.rivals) {
-          if (r.height >= 1.35 || r.flareCooldown > 0) continue;
+          if (r.height >= heliRivalHitCfg.maxHeight || r.flareCooldown > 0) continue;
           const dsR = Math.abs(this.signedTrackDelta(this.track.wrapS(r.s), flWrappedS));
           const dlR = Math.abs(r.lateral - fl.targetLat);
-          if (dsR < 2.1 && dlR < 1.65) {
+          if (dsR < heliRivalHitCfg.hitHalfS && dlR < heliRivalHitCfg.hitHalfLat) {
             fl.active = false;
             fl.inFlight = false;
             fl.mesh.visible = false;
             fl.warningMarker.visible = false;
-            r.speed *= 0.78;
-            r.flareSlowTimer = 1.35;
-            r.flareCooldown = 1.5;
+            r.speed *= heliRivalHitCfg.speedMult;
+            r.flareSlowTimer = heliRivalHitCfg.slowDurationSec;
+            r.flareCooldown = heliRivalHitCfg.cooldownSec;
             r.turboActive = false;
             r.nitroMode = 'none';
             r.turboTimer = 0;
-            r.nitro = Math.max(0, r.nitro - 25);
+            r.nitro = Math.max(0, r.nitro - heliRivalHitCfg.nitroLoss);
             this.emitSparks(r.mesh.position, 8, 6);
             break;
           }
@@ -5951,6 +6577,8 @@ export class MotoFugaGame {
 
     if (this.pS >= this.track.totalLength * totalLaps) {
       this.screen = 'gameover';
+      this.resetWheelieState(0);
+      this.audio.stopWheelieScrape();
       this.audio.updateContinuous(dt, false, 0, false, false, 0);
       this.callbacks.onScreenChange('gameover');
       this.callbacks.onHudUpdate(this.getSnapshot());
@@ -5965,15 +6593,26 @@ export class MotoFugaGame {
     if (this.heliTunnelState === 'in_tunnel') {
       targetHeliAudio = 0.08;
     } else if (this.heliTunnelState === 'approaching') {
-      const tApp = 1 - Math.max(0, Math.min(1, tunnelInfo.distToEntrance / 50));
+      const tApp = 1 - Math.max(0, Math.min(1, tunnelInfo.distToEntrance / heliPatrolCfg.visualTunnelLookahead));
       targetHeliAudio = 0.85 - tApp * 0.6;
     } else if (this.heliTunnelState === 'exiting') {
-      const tEx = Math.min(1, (0.65 - this.heliExitTimer) / 0.5);
+      const tEx = Math.min(1, (heliPatrolCfg.exitDiveDurationSec - this.heliExitTimer) / 0.5);
       targetHeliAudio = 0.15 + tEx * 0.7;
     }
     this.heliAudioLevel += (targetHeliAudio - this.heliAudioLevel) * Math.min(1, dt * 4.5);
 
-    const policeProx = Math.max(0, Math.min(1, 1 - nearestPoliceDist / 110));
+    const policeProx = Math.max(0, Math.min(1, 1 - nearestPoliceDist / POLICE_BALANCE.proximity.sirenMaxDist));
+    const wheelieScrape =
+      WHEELIE_BALANCE.enabled && this.wheelieActive && !this.pAirborne && this.wheelieWarningActive
+        ? Math.max(
+            0.15,
+            Math.min(
+              1,
+              (this.wheelieAngle - WHEELIE_BALANCE.highZoneWarning) /
+                Math.max(0.01, 1.0 - WHEELIE_BALANCE.highZoneWarning)
+            )
+          )
+        : 0;
     this.audio.updateContinuous(
       dt,
       true,
@@ -5982,7 +6621,8 @@ export class MotoFugaGame {
       this.pTurboActive,
       policeProx,
       this.tunnelAudioMix,
-      this.heliAudioLevel
+      this.heliAudioLevel,
+      wheelieScrape
     );
 
     // 13. Sync 3D transforms & sparks
@@ -6007,11 +6647,12 @@ export class MotoFugaGame {
     this.nitroBurstTimer = 0;
     this.recentNitroTimer = 0;
     this.recentSuperNitroTimer = 0;
+    this.cancelWheelieOnExternalImpact();
     this.pWobbleTimer = 0;
     this.pSpeed = 14;
     this.pInvuln = 1.6;
     this.pCrashCalmTimer = Math.max(this.pCrashCalmTimer, calmDuration);
-    this.pShake = Math.max(this.pShake, flashSeverity === 'takedown' ? 1.65 : 0.85);
+    this.pShake = Math.max(this.pShake, flashSeverity === 'takedown' ? POLICE_BALANCE.combatAndTakedown.takedown.shake : 0.85);
 
     // Lock active police cars into calm containment on their current lanes (no lateral teleport chase)
     for (const pol of this.police) {
@@ -6036,13 +6677,81 @@ export class MotoFugaGame {
     if (navigator.vibrate) navigator.vibrate(flashSeverity === 'takedown' ? [70, 35, 95] : 45);
   }
 
+  private resetWheelieState(cooldown = 0): void {
+    this.wheelieActive = false;
+    this.wheelieAngle = 0;
+    this.wheelieHoldTime = 0;
+    this.wheeliePendingNitro = 0;
+    this.wheelieEnteredRamp = false;
+    this.wheelieAirStyled = false;
+    this.wheelieCooldown = cooldown;
+    this.wheelieWarningActive = false;
+    this.wheelieGraceTimer = 0;
+    this.wheelieFlipGraceTimer = 0;
+    this.wheelieOscPhase = 0;
+    this.wheelieSparkTimer = 0;
+    this.wheelieKickTimer = 0;
+    this.wheelieWobbleRoll = 0;
+    this.wheelieCamBlend = 0;
+    this.wheelieMicroShake = 0;
+    this.wheelieHapticCooldown = 0;
+    this.wheelieWasWarning = false;
+    if (this.playerBikeModel) {
+      this.playerBikeModel.scale.set(1, 1, 1);
+      this.playerBikeModel.position.set(0, 0, 0);
+    }
+    this.playerTaillightMat.color.setHex(0xff2233);
+    this.playerTaillightPool.scale.set(2.0, 1, 2.8);
+    this.audio.stopWheelieScrape();
+  }
+
+  private cancelWheelieOnExternalImpact(): void {
+    if (!WHEELIE_BALANCE.enabled || (!this.wheelieActive && this.wheelieAngle <= 0)) return;
+    const aboveSweetSpot = this.wheelieActive && this.wheelieAngle >= WHEELIE_BALANCE.sweetSpotMin;
+    if (aboveSweetSpot) {
+      this.pNitroMode = 'none';
+      this.pTurboActive = false;
+      this.nitroBurstTimer = 0;
+      if (WHEELIE_BALANCE.loseExistingNitroOnFail) {
+        this.pTurbo = 0;
+      }
+    }
+    this.resetWheelieState(aboveSweetSpot ? WHEELIE_BALANCE.crashCooldownSec : 0);
+  }
+
+  private triggerWheelieFail(): void {
+    // Self-inflicted wheelie crash ("VIROU NO GRAU!"): loses pending & existing nitro, brief delay/glitch/invuln,
+    // while keeping pWanted and policeHits 100% UNCHANGED.
+    this.resetWheelieState(WHEELIE_BALANCE.crashCooldownSec);
+    this.pNitroMode = 'none';
+    this.pTurboActive = false;
+    this.nitroBurstTimer = 0;
+    this.recentNitroTimer = 0;
+    this.recentSuperNitroTimer = 0;
+    if (WHEELIE_BALANCE.loseExistingNitroOnFail) {
+      this.pTurbo = 0;
+    }
+    this.pSpeed = Math.max(12, this.pSpeed * WHEELIE_BALANCE.crashSpeedMult);
+    this.pLatVel *= 0.35;
+    this.pCrashRecoveryTimer = Math.max(this.pCrashRecoveryTimer, WHEELIE_BALANCE.crashDelaySec);
+    this.pCrashGlitchTimer = Math.max(this.pCrashGlitchTimer, WHEELIE_BALANCE.crashGlitchSec);
+    this.pShake = Math.max(this.pShake, WHEELIE_BALANCE.crashShake);
+    this.pInvuln = Math.max(this.pInvuln, WHEELIE_BALANCE.crashInvulnSec);
+    this.audio.playCrash();
+    this.callbacks.onCrashFlash('crash');
+    this.callbacks.onCallout('VIROU NO GRAU!', 'warn');
+    this.emitSparks(this.playerRoot.position, 14, 8);
+    if (navigator.vibrate) navigator.vibrate(35);
+  }
+
   private launchHelicopterFlare(): 'launched' | 'pool_full' | 'blocked' {
     if (!this.heliGroup || !this.heliGroup.visible || this.heliTunnelState !== 'pursuing') return 'blocked';
     const slot = this.flares.find((f) => !f.active);
     if (!slot) return 'pool_full';
 
+    const flCfg = HELICOPTER_BALANCE.flare;
     // Compute longitudinal speed-compensated impact point along track s for the locked target
-    const flightDuration = 1.25;
+    const flightDuration = flCfg.flightDurationSec;
     let targetS = this.pS;
     let targetLat = this.pLateral;
     let targetSpeed = this.pSpeed;
@@ -6058,8 +6767,11 @@ export class MotoFugaGame {
       targetSpeed = r.speed;
     }
 
-    const extraLeadSec = 0.56;
-    const extraLeadDist = Math.max(24, Math.min(46, targetSpeed * extraLeadSec));
+    const extraLeadSec = flCfg.extraLeadSec;
+    const extraLeadDist = Math.max(
+      flCfg.extraLeadMinDist,
+      Math.min(flCfg.extraLeadMaxDist, targetSpeed * extraLeadSec)
+    );
     const leadS = targetS + targetSpeed * flightDuration + extraLeadDist;
     const wrappedLeadS = this.track.wrapS(leadS);
     const dropSeg = this.track.getSegmentAt(wrappedLeadS);
@@ -6071,22 +6783,25 @@ export class MotoFugaGame {
     const flRoadHalfW = this.track.getRoadHalfWidthAt(wrappedLeadS);
     const flMedianHalfW = this.track.getMedianHalfWidthAt(wrappedLeadS);
     const onRightSide = targetLat >= 0;
-    const minL = onRightSide ? flMedianHalfW + 1.6 : -flRoadHalfW + 2.2;
-    const maxL = onRightSide ? flRoadHalfW - 2.2 : -(flMedianHalfW + 1.6);
-    const clampedLat = Math.max(minL, Math.min(maxL, targetLat + (Math.random() - 0.5) * 0.4));
+    const minL = onRightSide ? flMedianHalfW + flCfg.medianMargin : -flRoadHalfW + flCfg.roadOuterMargin;
+    const maxL = onRightSide ? flRoadHalfW - flCfg.roadOuterMargin : -(flMedianHalfW + flCfg.medianMargin);
+    const clampedLat = Math.max(
+      minL,
+      Math.min(maxL, targetLat + (Math.random() - 0.5) * flCfg.lateralJitterSpan)
+    );
 
     // Spawn at the real position directly underneath the helicopter (small negative Y offset)
     slot.startPos.copy(this.heliGroup.position);
-    slot.startPos.y -= 1.35;
+    slot.startPos.y -= flCfg.spawnOffsetY;
 
     // Sample fixed predicted impact point on the asphalt (reusing tmpSample, zero allocations; no mid-air homing)
     const impactSample = this.track.sample(wrappedLeadS, this.tmpSample);
     slot.targetPos
       .copy(impactSample.pos)
       .addScaledVector(impactSample.right, clampedLat)
-      .addScaledVector(impactSample.up, 0.08);
+      .addScaledVector(impactSample.up, flCfg.impactOffsetY);
 
-    const burnDuration = 2.1;
+    const burnDuration = flCfg.burnDurationSec;
     slot.active = true;
     slot.inFlight = true;
     slot.flightTime = 0;
@@ -6212,13 +6927,73 @@ export class MotoFugaGame {
       .addScaledVector(ps.tangent, -1.55)
       .addScaledVector(ps.up, pGroundY + 0.042);
     this.playerTaillightPool.quaternion.copy(this.playerRoot.quaternion);
-    this.playerTaillightMat.opacity = (0.18 + envDark * 0.28) * airFade;
+    if (WHEELIE_BALANCE.enabled && this.wheelieWarningActive && !this.pAirborne) {
+      const dangerT = Math.max(
+        0,
+        Math.min(
+          1,
+          (this.wheelieAngle - WHEELIE_BALANCE.highZoneWarning) /
+            Math.max(0.01, 1.0 - WHEELIE_BALANCE.highZoneWarning)
+        )
+      );
+      const pulse = 0.5 + 0.5 * Math.sin(this.elapsedTime * 28);
+      this.playerTaillightMat.color.setHex(pulse > 0.5 ? 0xff7a22 : 0xff2233);
+      this.playerTaillightMat.opacity = Math.min(0.92, (0.34 + envDark * 0.24 + dangerT * 0.34 + pulse * 0.16) * airFade);
+      this.playerTaillightPool.scale.set(2.15 + pulse * 0.55, 1, 3.0 + pulse * 0.75);
+    } else {
+      this.playerTaillightMat.color.setHex(0xff2233);
+      this.playerTaillightMat.opacity = (0.18 + envDark * 0.28) * airFade;
+      this.playerTaillightPool.scale.set(2.0, 1, 2.8);
+    }
 
     if (this.playerBikeModel) {
+      let wheeliePitchRad = 0;
+      if (WHEELIE_BALANCE.enabled && this.wheelieAngle > 0.001) {
+        const a = Math.max(0, Math.min(1, this.wheelieAngle));
+        if (a < WHEELIE_BALANCE.sweetSpotMin) {
+          const t = a / Math.max(0.01, WHEELIE_BALANCE.sweetSpotMin);
+          wheeliePitchRad = WHEELIE_BALANCE.visualPitchSweetMinRad * (1 - (1 - t) * (1 - t));
+        } else if (a < WHEELIE_BALANCE.sweetSpotMax) {
+          const t =
+            (a - WHEELIE_BALANCE.sweetSpotMin) /
+            Math.max(0.01, WHEELIE_BALANCE.sweetSpotMax - WHEELIE_BALANCE.sweetSpotMin);
+          wheeliePitchRad =
+            WHEELIE_BALANCE.visualPitchSweetMinRad +
+            (WHEELIE_BALANCE.visualPitchSweetMaxRad - WHEELIE_BALANCE.visualPitchSweetMinRad) * t;
+        } else {
+          const t =
+            (a - WHEELIE_BALANCE.sweetSpotMax) /
+            Math.max(0.01, 1.0 - WHEELIE_BALANCE.sweetSpotMax);
+          wheeliePitchRad =
+            WHEELIE_BALANCE.visualPitchSweetMaxRad +
+            (WHEELIE_BALANCE.visualPitchMaxRad - WHEELIE_BALANCE.visualPitchSweetMaxRad) * Math.pow(t, 0.9);
+        }
+      }
+
+      // Exact rear-wheel axle pivot compensation when grounded so rear tire stays planted on asphalt
+      if (wheeliePitchRad > 0.001 && !this.pAirborne) {
+        const sinP = Math.sin(wheeliePitchRad);
+        const cosP = Math.cos(wheeliePitchRad);
+        const pivotY = this.playerRearPivotZ * sinP + this.playerRearPivotY * (1 - cosP);
+        const pivotZ = this.playerRearPivotY * sinP - this.playerRearPivotZ * (1 - cosP);
+        this.playerBikeModel.position.set(0, pivotY, pivotZ);
+      } else {
+        this.playerBikeModel.position.set(0, 0, 0);
+      }
+
+      // Quick suspension micro-kick / squash when initiating a wheelie
+      if (this.wheelieKickTimer > 0) {
+        const kickT = this.wheelieKickTimer / 0.18;
+        const squash = Math.sin(kickT * Math.PI) * 0.08;
+        this.playerBikeModel.scale.set(1 + squash * 0.5, 1 - squash, 1 + squash * 0.3);
+      } else {
+        this.playerBikeModel.scale.set(1, 1, 1);
+      }
+
       this.playerBikeModel.rotation.set(
-        -this.pAirPitch,
+        -(this.pAirPitch + wheeliePitchRad),
         this.pDriftAngle,
-        -this.pLean
+        -this.pLean + this.wheelieWobbleRoll
       );
       // Brief blink during post-crash respawn invulnerability
       this.playerBikeModel.visible = this.pInvuln <= 0 || Math.floor(this.elapsedTime * 16) % 2 === 0;
@@ -6474,9 +7249,11 @@ export class MotoFugaGame {
 
     // Dynamic Helicopter patrolling smoothly (-12m..+35m) with tunnel approach / hidden / exit dive-in & overhead gantry/toll clearance
     if (this.heliGroup) {
-      const tq = this.track.queryTunnelAt(this.pS, 50);
-      const baseAlt = 17.5;
-      const highAlt = 31.0;
+      const hPatrol = HELICOPTER_BALANCE.patrol;
+      const hSpot = HELICOPTER_BALANCE.spotlightAndCadence;
+      const tq = this.track.queryTunnelAt(this.pS, hPatrol.visualTunnelLookahead);
+      const baseAlt = hPatrol.baseAlt;
+      const highAlt = hPatrol.highAlt;
       const baseSpotOpacity =
         (0.36 + this.timeOfDayNightFactor * 0.16) * (1 - this.timeOfDayDayFactor * 0.62);
 
@@ -6488,7 +7265,7 @@ export class MotoFugaGame {
         if (this.heliSpotMat) this.heliSpotMat.opacity = 0;
 
         // Pre-position helicopter above the tunnel exit while hidden so it dives smoothly on exit
-        const exitSample = this.track.sample(tq.exitS + 26, this.tmpSample);
+        const exitSample = this.track.sample(tq.exitS + hPatrol.exitPreposOffsetS, this.tmpSample);
         this.heliGroup.position
           .copy(exitSample.pos)
           .addScaledVector(exitSample.up, highAlt);
@@ -6499,14 +7276,14 @@ export class MotoFugaGame {
         if (this.heliTunnelState === 'in_tunnel') {
           // Just exited the covered tunnel stretch: start smooth dive-in & spotlight fade-in (~0.5s)
           this.heliTunnelState = 'exiting';
-          this.heliExitTimer = 0.65;
-          this.heliPatrolOffset = 24;
+          this.heliExitTimer = hPatrol.exitDiveDurationSec;
+          this.heliPatrolOffset = hPatrol.exitPatrolOffset;
         } else if (this.heliTunnelState === 'exiting') {
           this.heliExitTimer = Math.max(0, this.heliExitTimer - dt);
           if (this.heliExitTimer <= 0) {
             this.heliTunnelState = 'pursuing';
           }
-        } else if (tq.distToEntrance <= 50 && tq.distToEntrance > 0) {
+        } else if (tq.distToEntrance <= hPatrol.visualTunnelLookahead && tq.distToEntrance > 0) {
           this.heliTunnelState = 'approaching';
         } else {
           this.heliTunnelState = 'pursuing';
@@ -6517,18 +7294,22 @@ export class MotoFugaGame {
 
         // Smooth longitudinal patrol outside tunnels: slowly oscillates between -12m and +35m relative to player
         if (dt > 0) {
-          this.heliPatrolPhase += dt * (this.screen === 'playing' ? 0.24 : 0.14);
+          this.heliPatrolPhase +=
+            dt * (this.screen === 'playing' ? hPatrol.phaseSpeedPlaying : hPatrol.phaseSpeedAmbient);
         }
-        const desiredPatrolOffset = 11.5 + Math.sin(this.heliPatrolPhase) * 23.5; // -12m .. +35m
-        this.heliPatrolOffset += (desiredPatrolOffset - this.heliPatrolOffset) * Math.min(1, Math.max(0.05, dt * 1.4));
+        const desiredPatrolOffset =
+          hPatrol.offsetCenter + Math.sin(this.heliPatrolPhase) * hPatrol.offsetAmp; // -12m .. +35m
+        this.heliPatrolOffset +=
+          (desiredPatrolOffset - this.heliPatrolOffset) * Math.min(1, Math.max(0.05, dt * hPatrol.offsetLerpRate));
 
         let targetS = this.pS + this.heliPatrolOffset;
-        let alt = baseAlt + Math.sin(this.elapsedTime * 2.1) * 1.1;
+        let alt = baseAlt + Math.sin(this.elapsedTime * hPatrol.hoverBobFreq) * hPatrol.hoverBobAmp;
         let pitchX = 0.14;
-        let spotOpacity = this.pWanted >= WANTED_MIN_CHASE ? baseSpotOpacity : baseSpotOpacity * 0.85;
+        let spotOpacity =
+          this.pWanted >= RACE_PRESSURE_BALANCE.wantedMinChase ? baseSpotOpacity : baseSpotOpacity * 0.85;
 
         if (this.heliTunnelState === 'approaching') {
-          const appT = 1 - Math.max(0, Math.min(1, tq.distToEntrance / 50));
+          const appT = 1 - Math.max(0, Math.min(1, tq.distToEntrance / hPatrol.visualTunnelLookahead));
           const smoothApp = appT * appT * (3 - 2 * appT);
           // Climb above the tunnel entrance and fade spotlight out before bike enters
           alt = baseAlt + smoothApp * (highAlt - baseAlt);
@@ -6536,11 +7317,11 @@ export class MotoFugaGame {
           spotOpacity *= 1 - smoothApp;
           targetS = this.pS + Math.min(Math.max(10, this.heliPatrolOffset), Math.max(10, tq.distToEntrance - 2));
         } else if (this.heliTunnelState === 'exiting') {
-          const diveRaw = 1 - this.heliExitTimer / 0.65;
+          const diveRaw = 1 - this.heliExitTimer / hPatrol.exitDiveDurationSec;
           const diveT = diveRaw * diveRaw * (3 - 2 * diveRaw);
-          alt = highAlt + (baseAlt - highAlt) * diveT + Math.sin(this.elapsedTime * 2.1) * 0.6 * diveT;
+          alt = highAlt + (baseAlt - highAlt) * diveT + Math.sin(this.elapsedTime * hPatrol.hoverBobFreq) * 0.6 * diveT;
           pitchX = 0.14 + (1 - diveT) * 0.22;
-          const spotFade = Math.min(1, (0.65 - this.heliExitTimer) / 0.5);
+          const spotFade = Math.min(1, (hPatrol.exitDiveDurationSec - this.heliExitTimer) / 0.5);
           spotOpacity *= spotFade;
         } else if (this.track.overheadStructures.length > 0) {
           // Smoothly climb slightly when passing over Toll Plaza canopy or highway gantries
@@ -6548,11 +7329,11 @@ export class MotoFugaGame {
           let extraClimb = 0;
           for (const ov of this.track.overheadStructures) {
             const distOv = Math.abs(this.signedTrackDelta(heliWrapped, ov.s));
-            const span = ov.halfLength + 44;
+            const span = ov.halfLength + hPatrol.overheadClearSpanPad;
             if (distOv < span) {
               const t = 1 - distOv / span;
               const smooth = t * t * (3 - 2 * t);
-              const needed = Math.max(4.5, ov.clearanceHeight - baseAlt + 6.5);
+              const needed = Math.max(hPatrol.overheadMinClimb, ov.clearanceHeight - baseAlt + hPatrol.overheadClearMargin);
               extraClimb = Math.max(extraClimb, smooth * needed);
             }
           }
@@ -6561,7 +7342,9 @@ export class MotoFugaGame {
 
         const hs = this.track.sample(targetS, this.tmpSample);
         // Keep lateral hover safely inside the roadway corridor so helicopter never clips buildings/trees on tight curves
-        const sway = Math.sin(this.elapsedTime * 0.95) * (hs.roadHalfWidth * 0.44);
+        const sway =
+          Math.sin(this.elapsedTime * hPatrol.lateralSwayFreq) *
+          (hs.roadHalfWidth * hPatrol.lateralSwayRoadHalfMult);
         this.heliGroup.position
           .copy(hs.pos)
           .addScaledVector(hs.right, sway)
@@ -6581,12 +7364,19 @@ export class MotoFugaGame {
           dt > 0 &&
           (this.screen !== 'playing' || this.countdownTimer > 0)
         ) {
-          this.heliSpotSweepPhase += dt * 1.15;
-          const sweepS = this.pS + Math.max(4, this.heliPatrolOffset * 0.45 + 10);
+          this.heliSpotSweepPhase += dt * hSpot.sweepSpeedAmbient;
+          const sweepS =
+            this.pS +
+            Math.max(
+              hSpot.sweepOffsetMin,
+              this.heliPatrolOffset * hSpot.sweepOffsetPatrolMult + hSpot.sweepOffsetBase
+            );
           const sweepRoadHalfW = this.track.getRoadHalfWidthAt(sweepS);
-          const sweepLat = Math.sin(this.heliSpotSweepPhase) * (sweepRoadHalfW * 0.72);
-          this.heliSpotGroundS += (sweepS - this.heliSpotGroundS) * Math.min(1, dt * 5.0);
-          this.heliSpotGroundLat += (sweepLat - this.heliSpotGroundLat) * Math.min(1, dt * 5.0);
+          const sweepLat =
+            Math.sin(this.heliSpotSweepPhase) * (sweepRoadHalfW * hSpot.sweepWidthRoadHalfMultAmbient);
+          this.heliSpotGroundS += (sweepS - this.heliSpotGroundS) * Math.min(1, dt * hSpot.sweepGroundLerpAmbient);
+          this.heliSpotGroundLat +=
+            (sweepLat - this.heliSpotGroundLat) * Math.min(1, dt * hSpot.sweepGroundLerpAmbient);
         }
 
         // Aim spotlight cone toward current sweep or locked target with visual intensification during lock
@@ -6759,10 +7549,20 @@ export class MotoFugaGame {
     const speedRatio = Math.min(1, this.pSpeed / 76);
     const cam = this.getCameraPresetParams();
 
-    // Dynamic FOV widens smoothly during NITRO (+10°) / SUPER NITRO (+16°) and eases back to base FOV
+    // Smooth dynamic wheelie camera framing (slightly lower, closer, slightly higher lookAt & subtle FOV boost)
+    const targetWheelieCam =
+      WHEELIE_BALANCE.enabled && this.wheelieActive && !this.pAirborne
+        ? Math.min(1, 0.35 + this.wheelieAngle * 0.75)
+        : 0;
+    const wheelieCamRate = targetWheelieCam > this.wheelieCamBlend ? 5.5 : 6.5;
+    this.wheelieCamBlend += (targetWheelieCam - this.wheelieCamBlend) * Math.min(1, dt * wheelieCamRate);
+    if (this.wheelieCamBlend < 0.001 && targetWheelieCam === 0) this.wheelieCamBlend = 0;
+
+    // Dynamic FOV widens smoothly during NITRO (+10°) / SUPER NITRO (+16°) and subtle wheelie (+3.2°)
     const nitroFov = this.pNitroMode === 'blue' ? 16 : this.pNitroMode === 'red' ? 10 : 0;
+    const wheelieFov = this.wheelieCamBlend * 3.2;
     const glitchFov = this.pCrashGlitchTimer > 0 ? Math.sin(this.elapsedTime * 75) * 7.5 : 0;
-    const targetFov = cam.baseFov + speedRatio * 12 + nitroFov + glitchFov;
+    const targetFov = cam.baseFov + speedRatio * 12 + nitroFov + wheelieFov + glitchFov;
     const fovLerpRate = this.pCrashGlitchTimer > 0 ? 28 : targetFov > this.camera.fov ? 7.5 : 4.5;
     const prevFov = this.camera.fov;
     this.camera.fov += (targetFov - this.camera.fov) * Math.min(1, dt * fovLerpRate);
@@ -6771,8 +7571,11 @@ export class MotoFugaGame {
     }
 
     const nitroBack = this.pNitroMode === 'blue' ? 1.25 : this.pNitroMode === 'red' ? 0.75 : 0;
-    const backDist = cam.back + speedRatio * 1.1 + nitroBack;
-    const heightOff = cam.height + (this.pAirborne ? 0.55 : 0);
+    const wheelieBackPull = this.wheelieCamBlend * (this.cameraMode === 'baixa' ? 0.38 : 0.78);
+    const wheelieHeightDrop = this.wheelieCamBlend * (this.cameraMode === 'baixa' ? 0.18 : 0.42);
+    const wheelieLookLift = this.wheelieCamBlend * 0.45;
+    const backDist = Math.max(2.8, cam.back + speedRatio * 1.1 + nitroBack - wheelieBackPull);
+    const heightOff = cam.height + (this.pAirborne ? 0.55 : 0) - wheelieHeightDrop;
 
     // Sample spline behind & ahead so camera smoothly follows viaduct elevation & tight urban curvature
     const backSample = this.track.sample(this.pS - backDist, this.tmpSample3);
@@ -6829,11 +7632,11 @@ export class MotoFugaGame {
     this.tmpCamLook
       .copy(this.playerRoot.position)
       .addScaledVector(ps.tangent, cam.lookAhead)
-      .addScaledVector(ps.up, cam.lookUp);
+      .addScaledVector(ps.up, cam.lookUp + wheelieLookLift);
 
     // Gently blend look target height with upcoming road slope so viaduct climbs/descents frame cleanly
     if (Math.abs(ps.slopeAngle) > 0.025 || Math.abs(lookSample.slopeAngle) > 0.025) {
-      const targetLookY = lookSample.pos.y + cam.lookUp + this.pHeight * 0.3;
+      const targetLookY = lookSample.pos.y + cam.lookUp + wheelieLookLift + this.pHeight * 0.3;
       this.tmpCamLook.y = this.tmpCamLook.y * 0.65 + targetLookY * 0.35;
     }
     if (inAnyTunnel) {
@@ -6847,12 +7650,13 @@ export class MotoFugaGame {
     this.currentCamPos.lerp(this.tmpCamPos, smooth);
     this.currentCamLook.lerp(this.tmpCamLook, smooth);
 
-    if (this.pShake > 0.01) {
-      const mag = this.pShake * (this.pShake > 1.0 ? 0.36 : 0.28);
+    const crashMag = this.pShake > 0.01 ? this.pShake * (this.pShake > 1.0 ? 0.36 : 0.28) : 0;
+    const totalShakeMag = crashMag + this.wheelieMicroShake;
+    if (totalShakeMag > 0.004) {
       this.camera.position.set(
-        this.currentCamPos.x + (Math.random() - 0.5) * mag,
-        this.currentCamPos.y + (Math.random() - 0.5) * mag,
-        this.currentCamPos.z + (Math.random() - 0.5) * mag
+        this.currentCamPos.x + (Math.random() - 0.5) * totalShakeMag,
+        this.currentCamPos.y + (Math.random() - 0.5) * totalShakeMag,
+        this.currentCamPos.z + (Math.random() - 0.5) * totalShakeMag
       );
     } else {
       this.camera.position.copy(this.currentCamPos);
@@ -6890,7 +7694,7 @@ export class MotoFugaGame {
     for (const p of this.police) {
       if (!p.active) continue;
       activePoliceCount++;
-      if (Math.abs(p.s - this.pS) < 110) {
+      if (Math.abs(p.s - this.pS) < POLICE_BALANCE.proximity.hudActiveDist) {
         policeActive = true;
       }
     }
@@ -6908,13 +7712,18 @@ export class MotoFugaGame {
       turbo: Math.round(this.pTurbo),
       turboActive: this.pTurboActive,
       nitroMode: this.pNitroMode,
+      wheelieEnabled: WHEELIE_BALANCE.enabled,
+      wheelieActive: WHEELIE_BALANCE.enabled && this.wheelieActive,
+      wheelieAngle: WHEELIE_BALANCE.enabled ? Math.round(this.wheelieAngle * 1000) / 1000 : 0,
+      wheelieWarning: WHEELIE_BALANCE.enabled && this.wheelieWarningActive,
+      wheeliePendingNitro: WHEELIE_BALANCE.enabled ? Math.round(this.wheeliePendingNitro) : 0,
       wanted: Math.round(this.pWanted),
       wantedLevel: this.getWantedLevel(),
       activePoliceCount,
       airborne: this.pAirborne,
       policeActive,
       inTunnel: this.playerInTunnel,
-      offRadar: this.playerInTunnel && this.pWanted >= WANTED_MIN_CHASE,
+      offRadar: this.playerInTunnel && this.pWanted >= RACE_PRESSURE_BALANCE.wantedMinChase,
       trackId: this.track.config.id,
       trackName: this.track.config.name,
       timeOfDayPhase: this.timeOfDayPhase,

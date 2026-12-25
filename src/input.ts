@@ -16,10 +16,12 @@ export class InputManager {
   private touchSteer = 0; // -1..+1 continuous slide steering
   private touchDrift = false;
   private touchTurbo = false;
+  private touchWheelie = false;
   private touchActive = false;
   private steerPointerId: number | null = null;
   private driftPointers = new Set<number>();
   private turboPointers = new Set<number>();
+  private wheeliePointers = new Set<number>();
   private callbacks: InputCallbacks;
 
   private mobileControlMode: MobileControlMode = 'botoes';
@@ -58,9 +60,11 @@ export class InputManager {
       this.steerPointerId = null;
       this.driftPointers.clear();
       this.turboPointers.clear();
+      this.wheeliePointers.clear();
       this.touchSteer = 0;
       this.touchDrift = false;
       this.touchTurbo = false;
+      this.touchWheelie = false;
       this.gyroSteer = 0;
       this.resetTouchVisuals();
     };
@@ -163,6 +167,7 @@ export class InputManager {
     const steerRightHalf = steerPad?.querySelector<HTMLElement>('.steer-pad-right') ?? null;
     const driftBtn = document.getElementById('t-drift');
     const turboBtn = document.getElementById('t-turbo');
+    const wheelieBtn = document.getElementById('t-wheelie');
 
     const updateSteerVisual = (value: number, active: boolean) => {
       if (!steerPad) return;
@@ -285,11 +290,15 @@ export class InputManager {
     bindMultiTouchBtn(turboBtn, this.turboPointers, (v) => {
       this.touchTurbo = v;
     });
+    bindMultiTouchBtn(wheelieBtn, this.wheeliePointers, (v) => {
+      this.touchWheelie = v;
+    });
 
     this.resetTouchVisuals = () => {
       updateSteerVisual(0, false);
       driftBtn?.classList.remove('pressed');
       turboBtn?.classList.remove('pressed');
+      wheelieBtn?.classList.remove('pressed');
     };
   }
 
@@ -299,6 +308,7 @@ export class InputManager {
     let steer = 0;
     let drift = false;
     let turbo = false;
+    let wheelie = false;
     let airPitch = 0;
 
     // Keyboard
@@ -318,6 +328,9 @@ export class InputManager {
     if (this.keys.has('Space') || this.keys.has('KeyX')) {
       turbo = true;
     }
+    if (this.keys.has('KeyE')) {
+      wheelie = true;
+    }
 
     // Touch / Gyroscope controls (auto-accelerate on mobile so steering is effortless)
     if (this.isCoarsePointer()) {
@@ -329,6 +342,7 @@ export class InputManager {
       }
       if (this.touchDrift) drift = true;
       if (this.touchTurbo) turbo = true;
+      if (this.touchWheelie) wheelie = true;
     }
 
     // Hardware Gamepad API support
@@ -354,6 +368,7 @@ export class InputManager {
       steer: Math.max(-1, Math.min(1, steer)),
       drift,
       turbo,
+      wheelie,
       airPitch: Math.max(-1, Math.min(1, airPitch)),
     };
   }

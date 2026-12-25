@@ -738,6 +738,185 @@
       font-size: 13px;
     }
 
+    /* Optional Wheelie (GRAU) Pill Button & Balance Meter (hidden unless wheelieEnabled) */
+    .touch-btn.wheelie-touch {
+      display: none;
+      right: var(--safe-right);
+      bottom: calc(var(--safe-bottom) + 104px);
+      width: 120px;
+      height: 46px;
+      border-radius: 999px;
+      border: 2px solid rgba(0, 240, 255, 0.72);
+      background: rgba(14, 10, 24, 0.78);
+      color: #d6fbff;
+      font-size: 15px;
+      letter-spacing: 0.1em;
+      box-shadow: 0 4px 18px rgba(0, 0, 0, 0.45), 0 0 12px rgba(0, 240, 255, 0.22);
+    }
+    #touch-controls.wheelie-on .touch-btn.wheelie-touch {
+      display: flex;
+    }
+    #touch-controls.gyro-mode.wheelie-on .touch-btn.wheelie-touch {
+      bottom: calc(var(--safe-bottom) + 112px);
+      width: 126px;
+      height: 46px;
+    }
+    .touch-btn.wheelie-touch.pressed {
+      border-color: var(--neon-cyan);
+      background: rgba(0, 240, 255, 0.34);
+      box-shadow: 0 0 22px rgba(0, 240, 255, 0.65);
+    }
+    .touch-btn.wheelie-touch.warning {
+      border-color: #ff2a4d;
+      background: rgba(120, 12, 32, 0.72);
+      color: #ffe3e8;
+      box-shadow: 0 0 22px rgba(255, 42, 77, 0.85), inset 0 0 12px rgba(255, 70, 96, 0.35);
+      animation: wheelieDangerPulse 0.36s ease-in-out infinite alternate;
+    }
+
+    @keyframes wheelieDangerPulse {
+      from {
+        border-color: #ff3b5c;
+        box-shadow: 0 0 14px rgba(255, 42, 77, 0.65);
+      }
+      to {
+        border-color: #ff99a8;
+        box-shadow: 0 0 26px rgba(255, 36, 72, 0.98);
+      }
+    }
+
+    #wheelie-meter {
+      position: absolute;
+      right: var(--safe-right);
+      bottom: calc(var(--safe-bottom) + 74px);
+      width: 152px;
+      padding: 6px 10px 7px;
+      border-radius: 10px;
+      background: rgba(14, 10, 24, 0.86);
+      border: 1.5px solid rgba(0, 240, 255, 0.56);
+      backdrop-filter: blur(8px);
+      box-shadow: 0 6px 20px rgba(0, 0, 0, 0.48), 0 0 14px rgba(0, 240, 255, 0.2);
+      pointer-events: none;
+      display: none;
+      transition: border-color 0.1s ease, box-shadow 0.1s ease;
+    }
+    #wheelie-meter.show {
+      display: block;
+    }
+    #wheelie-meter.warning {
+      border-color: #ff2a4d;
+      background: rgba(34, 8, 18, 0.9);
+      box-shadow: 0 0 22px rgba(255, 42, 77, 0.78);
+      animation: wheelieDangerPulse 0.36s ease-in-out infinite alternate;
+    }
+    #hud.touch-on #wheelie-meter {
+      bottom: calc(var(--safe-bottom) + 158px);
+      width: 142px;
+    }
+    #hud.touch-on.gyro-mode #wheelie-meter {
+      bottom: calc(var(--safe-bottom) + 166px);
+    }
+    #hud.touch-on.wheelie-on .hud-speed-card {
+      bottom: calc(var(--safe-bottom) + 210px);
+    }
+    #hud.touch-on.gyro-mode.wheelie-on .hud-speed-card {
+      bottom: calc(var(--safe-bottom) + 218px);
+    }
+    .wheelie-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-bottom: 4px;
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: 0.08em;
+      color: var(--neon-cyan);
+    }
+    #wheelie-meter.warning .wheelie-header {
+      color: #ff6b82;
+    }
+    .wheelie-title-limit {
+      display: none;
+      color: #ff4766;
+      text-shadow: 0 0 8px rgba(255, 42, 77, 0.85);
+      letter-spacing: 0.1em;
+    }
+    #wheelie-meter.warning .wheelie-title-normal {
+      display: none;
+    }
+    #wheelie-meter.warning .wheelie-title-limit {
+      display: inline;
+    }
+    .wheelie-bonus {
+      color: var(--sunset-gold);
+      font-variant-numeric: tabular-nums;
+    }
+    .wheelie-track {
+      position: relative;
+      width: 100%;
+      height: 10px;
+      border-radius: 99px;
+      overflow: hidden;
+      background: linear-gradient(
+        90deg,
+        rgba(255, 255, 255, 0.1) 0%,
+        rgba(255, 255, 255, 0.1) 32%,
+        rgba(0, 240, 255, 0.32) 32%,
+        rgba(46, 255, 158, 0.38) 78%,
+        rgba(255, 46, 86, 0.52) 78%,
+        rgba(255, 20, 56, 0.78) 100%
+      );
+      border: 1px solid rgba(255, 255, 255, 0.22);
+    }
+    .wheelie-sweet-zone {
+      position: absolute;
+      left: 32%;
+      width: 46%;
+      top: 0;
+      bottom: 0;
+      border-left: 1.5px solid rgba(0, 240, 255, 0.75);
+      border-right: 1.5px solid rgba(255, 70, 96, 0.9);
+      pointer-events: none;
+    }
+    .wheelie-limit-tick {
+      position: absolute;
+      left: 96%;
+      top: 0;
+      bottom: 0;
+      width: 2.5px;
+      transform: translateX(-50%);
+      background: #ff2244;
+      box-shadow: 0 0 6px #ff2244;
+      pointer-events: none;
+      z-index: 2;
+    }
+    .wheelie-fill {
+      position: absolute;
+      left: 0;
+      top: 0;
+      bottom: 0;
+      width: 0%;
+      background: linear-gradient(90deg, #00f0ff 0%, #32ff99 72%, #ffbe55 100%);
+      border-radius: 99px;
+      box-shadow: 0 0 10px rgba(0, 240, 255, 0.6);
+    }
+    #wheelie-meter.warning .wheelie-fill {
+      background: linear-gradient(90deg, #ff8833 0%, #ff3b5c 70%, #ff143c 100%);
+      box-shadow: 0 0 12px rgba(255, 59, 92, 0.9);
+    }
+    .wheelie-marker {
+      position: absolute;
+      top: -1px;
+      bottom: -1px;
+      left: 0%;
+      width: 3px;
+      transform: translateX(-50%);
+      background: #ffffff;
+      box-shadow: 0 0 6px #ffffff;
+      border-radius: 99px;
+      z-index: 3;
+    }
+
     /* ================= TITLE, GARAGE & FINISH SCREENS ================= */
     .screen-overlay {
       position: absolute;
@@ -1432,6 +1611,30 @@
       #hud.touch-on.gyro-mode .hud-speed-card {
         bottom: calc(var(--safe-bottom) + 96px);
       }
+      .touch-btn.wheelie-touch {
+        bottom: calc(var(--safe-bottom) + 94px);
+        width: 112px;
+        height: 44px;
+        font-size: 14px;
+      }
+      #touch-controls.gyro-mode.wheelie-on .touch-btn.wheelie-touch {
+        bottom: calc(var(--safe-bottom) + 104px);
+        width: 118px;
+        height: 44px;
+      }
+      #hud.touch-on #wheelie-meter {
+        bottom: calc(var(--safe-bottom) + 146px);
+        width: 128px;
+      }
+      #hud.touch-on.gyro-mode #wheelie-meter {
+        bottom: calc(var(--safe-bottom) + 156px);
+      }
+      #hud.touch-on.wheelie-on .hud-speed-card {
+        bottom: calc(var(--safe-bottom) + 196px);
+      }
+      #hud.touch-on.gyro-mode.wheelie-on .hud-speed-card {
+        bottom: calc(var(--safe-bottom) + 206px);
+      }
       .speed-val { font-size: 32px; }
       #callout-banner {
         top: calc(var(--safe-top) + 172px);
@@ -1486,6 +1689,30 @@
       }
       #hud.touch-on.gyro-mode .hud-speed-card {
         bottom: calc(var(--safe-bottom) + 98px);
+      }
+      #hud.touch-on.wheelie-on .hud-speed-card {
+        right: calc(var(--safe-right) + 216px);
+        bottom: var(--safe-bottom);
+      }
+      #hud.touch-on.gyro-mode.wheelie-on .hud-speed-card {
+        right: calc(var(--safe-right) + 142px);
+        bottom: var(--safe-bottom);
+      }
+      .touch-btn.wheelie-touch {
+        bottom: calc(var(--safe-bottom) + 96px);
+        width: 112px;
+        height: 44px;
+        font-size: 14px;
+      }
+      #touch-controls.gyro-mode.wheelie-on .touch-btn.wheelie-touch {
+        bottom: calc(var(--safe-bottom) + 104px);
+      }
+      #hud.touch-on #wheelie-meter {
+        bottom: calc(var(--safe-bottom) + 146px);
+        width: 130px;
+      }
+      #hud.touch-on.gyro-mode #wheelie-meter {
+        bottom: calc(var(--safe-bottom) + 154px);
       }
       .steer-pad {
         width: 206px;
@@ -1741,6 +1968,21 @@
         </div>
       </div>
 
+      <!-- Compact Wheelie Balance Meter (shown ONLY while wheelieActive === true) -->
+      <div id="wheelie-meter" aria-hidden="true">
+        <div class="wheelie-header">
+          <span class="wheelie-title-normal">GRAU</span>
+          <span class="wheelie-title-limit">LIMITE!</span>
+          <span id="wheelie-bonus" class="wheelie-bonus">EQ.</span>
+        </div>
+        <div class="wheelie-track">
+          <div class="wheelie-sweet-zone"></div>
+          <div class="wheelie-limit-tick"></div>
+          <div id="wheelie-fill" class="wheelie-fill"></div>
+          <div id="wheelie-marker" class="wheelie-marker"></div>
+        </div>
+      </div>
+
       <!-- Custom Touch Controls for Phones/Tablets -->
       <div id="touch-controls">
         <div id="gyro-pill">↻ GIROSCÓPIO ATIVO</div>
@@ -1750,6 +1992,7 @@
           <div class="steer-pad-half steer-pad-right" aria-hidden="true">▶</div>
           <div id="steer-thumb" class="steer-thumb" aria-hidden="true"></div>
         </div>
+        <button id="t-wheelie" class="touch-btn wheelie-touch" type="button" aria-label="Empinar Grau">GRAU</button>
         <button id="t-drift" class="touch-btn drift-touch" type="button" aria-label="Freio ou Drift">
           <span class="btn-label-main">FREIO</span>
           <span class="btn-label-sub">/ DRIFT</span>

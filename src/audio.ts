@@ -36,6 +36,9 @@ export class RacingAudio {
   private heliRotorFilter: BiquadFilterNode | null = null;
   private heliRotorGain: GainNode | null = null;
 
+  private wheelieScrapeFilter: BiquadFilterNode | null = null;
+  private wheelieScrapeGain: GainNode | null = null;
+
   private noiseBuffer: AudioBuffer | null = null;
 
   constructor() {
@@ -195,6 +198,30 @@ export class RacingAudio {
 
     heliSrc.start();
     chopLfo.start();
+
+    // 5. Subtle Wheelie Tail-Scrape (high bandpass-filtered noise, active only near flip limit on asphalt)
+    const scrapeSrc = ctx.createBufferSource();
+    scrapeSrc.buffer = this.noiseBuffer;
+    scrapeSrc.loop = true;
+
+    this.wheelieScrapeFilter = ctx.createBiquadFilter();
+    this.wheelieScrapeFilter.type = 'bandpass';
+    this.wheelieScrapeFilter.frequency.value = 2800;
+    this.wheelieScrapeFilter.Q.value = 4.2;
+
+    this.wheelieScrapeGain = ctx.createGain();
+    this.wheelieScrapeGain.gain.value = 0.0001;
+
+    scrapeSrc.connect(this.wheelieScrapeFilter);
+    this.wheelieScrapeFilter.connect(this.wheelieScrapeGain);
+    this.wheelieScrapeGain.connect(dest);
+    scrapeSrc.start();
+  }
+
+  public stopWheelieScrape(): void {
+    const ctx = this.manager.context;
+    if (!ctx || !this.wheelieScrapeGain) return;
+    this.wheelieScrapeGain.gain.setTargetAtTime(0.0001, ctx.currentTime, 0.02);
   }
 
   public updateContinuous(
@@ -205,7 +232,8 @@ export class RacingAudio {
     turboActive: boolean,
     policeProximity: number,
     tunnelMix = 0,
-    heliLevel = 0
+    heliLevel = 0,
+    wheelieScrape = 0
   ): void {
     const ctx = this.manager.context;
     if (!ctx || !this.synthsReady || !this.engineGain || !this.engineOsc1 || !this.engineOsc2 || !this.engineFilter) {
@@ -218,6 +246,7 @@ export class RacingAudio {
       this.driftGain?.gain.setTargetAtTime(0.0001, now, 0.05);
       this.sirenGain?.gain.setTargetAtTime(0.0001, now, 0.08);
       this.heliRotorGain?.gain.setTargetAtTime(0.0001, now, 0.08);
+      this.wheelieScrapeGain?.gain.setTargetAtTime(0.0001, now, 0.02);
       return;
     }
 
@@ -260,6 +289,18 @@ export class RacingAudio {
       const targetHeliGain = hLvl > 0.01 ? hLvl * 0.045 : 0.0001;
       this.heliRotorGain.gain.setTargetAtTime(targetHeliGain, now, 0.12);
       this.heliRotorFilter.frequency.setTargetAtTime(130 - tMix * 75, now, 0.12);
+    }
+
+    // Wheelie tail-scrape audio (high bandpass-filtered noise scaling near flip limit)
+    if (this.wheelieScrapeGain && this.wheelieScrapeFilter) {
+      const sc = Math.max(0, Math.min(1, wheelieScrape));
+      if (sc > 0.01) {
+        const targetScrape = 0.02 + sc * 0.055;
+        this.wheelieScrapeGain.gain.setTargetAtTime(targetScrape, now, 0.03);
+        this.wheelieScrapeFilter.frequency.setTargetAtTime(2400 + sc * 1500, now, 0.03);
+      } else {
+        this.wheelieScrapeGain.gain.setTargetAtTime(0.0001, now, 0.02);
+      }
     }
   }
 
