@@ -171,7 +171,11 @@ async function bootstrap(): Promise<void> {
         finishHeadline.textContent = `${snap.position}º LUGAR!`;
         finishSub.textContent =
           snap.position === 1
-            ? 'Vitória absoluta! Você dominou a fuga costeira ao entardecer!'
+            ? snap.trackId === 'zona_rural'
+              ? 'Vitória absoluta! Você dominou as estradas da Zona Rural!'
+              : snap.trackId === 'freeway'
+              ? 'Vitória absoluta! Você dominou a Freeway do fim da madrugada ao amanhecer!'
+              : 'Vitória absoluta! Você dominou a fuga costeira ao entardecer!'
             : snap.position <= 3
             ? 'Pódio garantido! Use mais derrapagens e rampas para buscar o 1º lugar.'
             : 'Os rivais escaparam desta vez. Colete mais nitros e corte o trânsito!';
@@ -254,29 +258,53 @@ async function bootstrap(): Promise<void> {
     },
   });
 
+  const trackCounterEl = document.getElementById('track-counter');
+  const btnTrackPrev = document.getElementById('btn-track-prev') as HTMLButtonElement | null;
+  const btnTrackNext = document.getElementById('btn-track-next') as HTMLButtonElement | null;
+
+  const syncTrackSelectionUI = () => {
+    const idx = Math.max(
+      0,
+      TRACKS.findIndex((item) => item.id === selectedTrackId)
+    );
+    const activeTrack = TRACKS[idx] ?? TRACKS[0];
+    if (trackCounterEl) {
+      trackCounterEl.textContent = `${idx + 1} / ${TRACKS.length}`;
+    }
+    trackListEl.innerHTML = '';
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'choice-btn track-btn selected';
+    btn.dataset.track = activeTrack.id;
+    btn.setAttribute('aria-label', `${activeTrack.name} · ${activeTrack.summary}`);
+    btn.innerHTML = `
+      <span class="choice-meta">
+        <span class="choice-name">${activeTrack.name}</span>
+        <span class="choice-sub">· ${activeTrack.summary}</span>
+      </span>
+    `;
+    btn.addEventListener('click', () => cycleTrack(1));
+    trackListEl.appendChild(btn);
+  };
+
+  const cycleTrack = (delta: number) => {
+    const curIdx = Math.max(
+      0,
+      TRACKS.findIndex((item) => item.id === selectedTrackId)
+    );
+    const nextIdx = (curIdx + delta + TRACKS.length) % TRACKS.length;
+    const nextTrack = TRACKS[nextIdx];
+    selectedTrackId = nextTrack.id;
+    game.setTrack(nextTrack.id);
+    syncTrackSelectionUI();
+  };
+
+  btnTrackPrev?.addEventListener('click', () => cycleTrack(-1));
+  btnTrackNext?.addEventListener('click', () => cycleTrack(1));
+
   // Render Track, Rider & Bike selection cards with subtle personality icons
   const renderGarageCards = () => {
-    trackListEl.innerHTML = '';
-    for (const t of TRACKS) {
-      const btn = document.createElement('button');
-      btn.type = 'button';
-      btn.className = `choice-btn track-btn${t.id === selectedTrackId ? ' selected' : ''}`;
-      btn.dataset.track = t.id;
-      btn.innerHTML = `
-        <span class="choice-meta">
-          <span class="choice-name">${t.name}</span>
-          <span class="choice-sub">${t.summary}</span>
-        </span>
-      `;
-      btn.addEventListener('click', () => {
-        selectedTrackId = t.id;
-        game.setTrack(t.id);
-        trackListEl.querySelectorAll('.choice-btn').forEach((el) => {
-          el.classList.toggle('selected', (el as HTMLElement).dataset.track === t.id);
-        });
-      });
-      trackListEl.appendChild(btn);
-    }
+    syncTrackSelectionUI();
 
     riderListEl.innerHTML = '';
     for (const r of playableCharacters) {

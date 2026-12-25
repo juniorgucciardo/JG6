@@ -278,8 +278,11 @@ export type TrackEdgeType =
   | 'tunnel_wall'
   | 'urban'
   | 'bridge'
+  | 'rural_fields'
+  | 'rural_farm'
+  | 'freeway'
   | 'none';
-export type TrackSceneryStyle = 'coastal_orla';
+export type TrackSceneryStyle = 'coastal_orla' | 'rural_countryside' | 'freeway';
 
 export interface TrackMedianOpening {
   /** Longitudinal offset in meters from the start of this segment */
@@ -344,6 +347,8 @@ export interface TrackThemeConfig {
     toneMappingExposure: number;
   };
   sceneryStyle: TrackSceneryStyle;
+  /** Optional distant horizon silhouette style (e.g. 'hills' for low-poly serra/morros) */
+  horizon?: 'none' | 'hills';
   ground: {
     oceanColorDeep: [number, number, number];
     oceanColorReflect: [number, number, number];
@@ -354,6 +359,9 @@ export interface TrackThemeConfig {
     sandPos: [number, number, number];
   };
   roadMaterials: {
+    asphaltStyle?: 'urban_divided' | 'rural_highway' | 'freeway_highway';
+    medianStyle?: 'curb_turf' | 'concrete_barrier';
+    showNeonRail?: boolean;
     sidewalkBaseColor: string;
     sidewalkGridColor: string;
     skirtColor: number;
@@ -414,6 +422,10 @@ export interface TrackSpawningConfig {
     startOffsetMeters: number;
     endMarginMeters: number;
     lanePatternNorm: number[];
+    /** Optional traffic density multiplier (default 1.0) */
+    trafficDensity?: number;
+    /** Optional box trucks enabled in traffic (default false) */
+    allowTrucks?: boolean;
   };
   scenery: {
     streetlightSpacingMeters: number;
@@ -424,7 +436,14 @@ export interface TrackSpawningConfig {
   };
 }
 
-export type TimeOfDayPreset = 'sunset' | 'dusk' | 'neon_night';
+export type TimeOfDayPreset =
+  | 'day'
+  | 'sunset'
+  | 'dusk'
+  | 'neon_night'
+  | 'pre_dawn'
+  | 'dawn_break'
+  | 'sunrise';
 
 export interface TrackTimeOfDayConfig {
   mode: 'fixed' | 'by_lap';
@@ -478,6 +497,31 @@ export interface TunnelQuery {
   distToExit: number;
   exitS: number;
   ceilingHeight: number;
+}
+
+export interface TollIslandCollider {
+  centerLat: number;
+  halfWidth: number;
+}
+
+export interface TollOpenLane {
+  centerLat: number;
+  halfWidth: number;
+}
+
+export interface TollPlazaDef {
+  s: number;
+  halfLength: number;
+  canopyHeight: number;
+  openLanesRight: TollOpenLane[];
+  openLanesLeft: TollOpenLane[];
+  islands: TollIslandCollider[];
+}
+
+export interface OverheadStructureDef {
+  s: number;
+  halfLength: number;
+  clearanceHeight: number;
 }
 
 export interface RampDef {

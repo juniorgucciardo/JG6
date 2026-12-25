@@ -806,14 +806,59 @@
       margin-bottom: 10px;
       text-align: left;
     }
-    .track-list {
-      display: grid;
-      grid-template-columns: 1fr 1fr;
+    .track-counter {
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: 0.08em;
+      color: var(--neon-cyan);
+      opacity: 0.9;
+    }
+    .track-carousel {
+      display: flex;
+      align-items: center;
       gap: 6px;
     }
+    .track-nav-btn {
+      flex: 0 0 38px;
+      width: 38px;
+      min-height: 46px;
+      padding: 0;
+      border-radius: 10px;
+      border: 1.5px solid rgba(255, 255, 255, 0.22);
+      background: rgba(255, 255, 255, 0.07);
+      color: #fff;
+      font-family: inherit;
+      font-size: 15px;
+      font-weight: 700;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      transition: background 0.12s ease, border-color 0.12s ease, transform 0.08s ease;
+    }
+    .track-nav-btn:hover {
+      border-color: var(--neon-cyan);
+      background: rgba(0, 240, 255, 0.16);
+    }
+    .track-nav-btn:active {
+      transform: scale(0.94);
+    }
+    .track-list {
+      flex: 1;
+      min-width: 0;
+      display: flex;
+      align-items: stretch;
+    }
     .track-btn {
-      justify-content: flex-start;
-      padding: 7px 11px;
+      flex: 1;
+      width: 100%;
+      min-width: 0;
+      justify-content: center;
+      text-align: center;
+      padding: 6px 10px;
+    }
+    .track-btn .choice-meta {
+      align-items: center;
     }
     .choice-btn {
       width: 100%;
@@ -1077,7 +1122,17 @@
         font-size: 13px;
       }
       .track-section {
-        margin-bottom: 8px;
+        margin-bottom: 7px;
+      }
+      .track-nav-btn {
+        flex: 0 0 36px;
+        width: 36px;
+        min-height: 44px;
+        font-size: 14px;
+      }
+      .track-btn {
+        min-width: 156px;
+        padding: 5px 9px;
       }
       .garage-grid {
         grid-template-columns: 1fr 1fr;
@@ -1481,8 +1536,15 @@
 
         <!-- Track Selection -->
         <div class="garage-section track-section">
-          <div class="section-label"><span>PISTA</span></div>
-          <div id="track-list" class="track-list" role="group" aria-label="Escolher Pista"></div>
+          <div class="section-label">
+            <span>PISTA</span>
+            <span id="track-counter" class="track-counter">1 / 3</span>
+          </div>
+          <div class="track-carousel">
+            <button id="btn-track-prev" class="track-nav-btn" type="button" aria-label="Pista anterior">◀</button>
+            <div id="track-list" class="track-list" role="group" aria-label="Escolher Pista"></div>
+            <button id="btn-track-next" class="track-nav-btn" type="button" aria-label="Próxima pista">▶</button>
+          </div>
         </div>
 
         <!-- Rider & Bike Selection -->
